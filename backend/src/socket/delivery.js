@@ -1,5 +1,6 @@
 const { users, publicKeys, messageQueue, groups } = require('../state/runtimeState');
 const { getPendingMessages, markMessagesDelivered } = require('../database');
+const { memberStatus, GROUP_STATUS } = require('./utils/shared');
 
 const ACK_TIMEOUT_MS = 5000;
 const MAX_QUEUE_PER_USER = 500;
@@ -62,13 +63,17 @@ function groupPublicData(groupID, group) {
         createdBy: group.createdBy,
         signature: group.signature,
         groupKeys: group.members.map(username => ({ username, publicKey: publicKeys.get(username) })),
+        // 'accepted' | 'invited' | 'left' para cada membro da lista assinada.
+        memberStatus: Object.fromEntries(group.members.map(username => [username, memberStatus(group, username)])),
     };
 }
 
 function sendGroupsToUser(socket, userID) {
     const userGroups = [];
     for (const [groupID, group] of groups.entries()) {
-        if (group.members.includes(userID)) userGroups.push(groupPublicData(groupID, group));
+        if (!group.members.includes(userID)) continue;
+        if (memberStatus(group, userID) === GROUP_STATUS.LEFT) continue;
+        userGroups.push(groupPublicData(groupID, group));
     }
     socket.emit('your_groups', userGroups);
 }

@@ -2,7 +2,7 @@ const registerAuthHandlers = require('./handlers/authHandler');
 const registerUserHandlers = require('./handlers/userHandler');
 const registerMessageHandlers = require('./handlers/messageHandler');
 const registerGroupHandlers = require('./handlers/groupHandler');
-const { users, onlineUserIDs } = require('./utils/shared');
+const { users, emitUserList } = require('./utils/shared');
 
 module.exports = function setupSocket(io) {
     io.on('connection', socket => {
@@ -17,7 +17,7 @@ module.exports = function setupSocket(io) {
             const user = users.get(socket.id);
             if (user) {
                 users.delete(socket.id);
-                io.emit('user_list_update', onlineUserIDs());
+                emitUserList(io);
                 console.log('User disconnected:', user.userID);
             }
         });

@@ -220,6 +220,22 @@ async function discardPendingMessages(receiverID) {
     );
 }
 
+// Quem sai de um grupo não deve receber depois as mensagens que ficaram na fila.
+async function discardPendingGroupMessages(receiverID, groupID) {
+    await pool.query(
+        `
+        UPDATE messages
+        SET delivery_status = 'delivered',
+            delivered_at = NOW()
+        WHERE receiver_id = $1
+          AND group_id = $2::uuid
+          AND message_type = 'group'
+          AND delivery_status = 'pending'
+        `,
+        [receiverID, compactHexToUuid(groupID)]
+    );
+}
+
 async function getDirectHistory(userID, peerID) {    const result = await pool.query(
         `
         SELECT
@@ -274,5 +290,6 @@ module.exports = {
     getPendingMessages,
     markMessagesDelivered,
     discardPendingMessages,
+    discardPendingGroupMessages,
     getDirectHistory,
 };

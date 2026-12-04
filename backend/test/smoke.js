@@ -39,43 +39,87 @@ async function main() {
     const ids = { alice: C.createIdentity(), bob: C.createIdentity(), carol: C.createIdentity() };
     const alice = name('alice'), bob = name('bob'), carol = name('carol');
 
+    // Primeiro acesso de cada identidade = criar conta (create: true); depois, entrar.
+    const created = new Set();
+    const sign = (ident, userID, ch, create) =>
+        C.signRegistration(ident.privateKey, userID, ch.nonce, ch.audience, create ? 'create' : 'login');
     async function login(socket, userID, ident, overrides = {}) {
         const ch = await emit(socket, 'get_auth_challenge', {});
-        return emit(socket, 'register_public_key', {
+        const create = overrides.create ?? !created.has(userID);
+        const result = await emit(socket, 'register_public_key', {
             userID,
             publicKey: ident.publicKey,
-            signature: C.signRegistration(ident.privateKey, userID, ch.nonce),
+            signature: sign(ident, userID, ch, create),
+            create,
             ...overrides,
         });
+        if (result.success) created.add(userID);
+        return result;
     }
 
-    const sAlice = await connect();
+    let sAlice = await connect();
     const sBob = await connect();
     let sCarol = await connect();
+
+    // Conexão que nunca se autentica: não pode ver presença nem o diretório de chaves.
+    const sLurker = await connect();
+    const lurkerQuiet = never(sLurker, 'user_list_update', 2500);
 
     let r = await login(sAlice, alice, ids.alice);
     check('alice autentica com a própria chave', r.success === true);
     r = await login(sBob, bob, ids.bob);
     check('bob autentica', r.success === true);
+    check('socket não autenticado não recebe user_list_update', await lurkerQuiet);
+    r = await emit(sLurker, 'request_public_key', { targetUserID: alice });
+    check('request_public_key sem autenticação é recusado (não vaza a chave)', r.success === false && !r.publicKey);
 
     const sMallory = await connect();
     const evil = C.createIdentity();
     r = await login(sMallory, alice, ids.alice, {
-        signature: C.signRegistration(evil.privateKey, alice, 'x'.repeat(64)),
+        create: false,
+        signature: C.signRegistration(evil.privateKey, alice, 'x'.repeat(64), 'chat-ecc-server', 'login'),
     });
     check('impersonar alice (sabendo só a chave pública) é recusado', r.success === false);
 
+    const chTake = await emit(sMallory, 'get_auth_challenge', {});
     r = await emit(sMallory, 'register_public_key', {
-        userID: alice, publicKey: ids.alice.publicKey, signature: 'a'.repeat(128),
+        userID: alice, publicKey: evil.publicKey, create: true, signature: sign(evil, alice, chTake, true),
+    });
+    check('criar conta com nome já usado é recusado (USERNAME_TAKEN) sem trocar a chave', r.success === false && r.code === 'USERNAME_TAKEN');
+
+    const chGhost = await emit(sMallory, 'get_auth_challenge', {});
+    r = await emit(sMallory, 'register_public_key', {
+        userID: name('fantasma'), publicKey: evil.publicKey, create: false, signature: sign(evil, name('fantasma'), chGhost, false),
+    });
+    check('entrar numa conta que não existe (UNKNOWN_USER) não cria a conta', r.success === false && r.code === 'UNKNOWN_USER');
+
+    const chBadId = await emit(sMallory, 'get_auth_challenge', {});
+    r = await emit(sMallory, 'register_public_key', {
+        userID: 'Mallory X', publicKey: evil.publicKey, create: true, signature: sign(evil, 'Mallory X', chBadId, true),
+    });
+    check('nome fora da política (maiúscula/espaço) é recusado', r.success === false && r.code === 'INVALID_PARAMS');
+
+    const sTwin = await connect();
+    const replaced = once(sAlice, 'session_replaced', 3000).then(() => true, () => false);
+    r = await login(sTwin, alice, ids.alice, { create: false });
+    check('login da mesma conta em outra conexão é aceito...', r.success === true);
+    check('...e a sessão anterior recebe session_replaced', await replaced);
+    sTwin.disconnect();
+    sAlice = await connect();
+    r = await login(sAlice, alice, ids.alice, { create: false });
+    check('alice volta a autenticar após o teste de sessão única', r.success === true);
+
+    r = await emit(sMallory, 'register_public_key', {
+        userID: alice, publicKey: ids.alice.publicKey, signature: 'a'.repeat(128), create: false,
     });
     check('registro sem desafio é recusado', r.success === false);
 
     const ch = await emit(sMallory, 'get_auth_challenge', {});
-    const sig = C.signRegistration(evil.privateKey, alice, ch.nonce);
-    r = await emit(sMallory, 'register_public_key', { userID: alice, publicKey: evil.publicKey, signature: sig });
+    const sig = sign(evil, alice, ch, false);
+    r = await emit(sMallory, 'register_public_key', { userID: alice, publicKey: evil.publicKey, signature: sig, create: false });
     check('trocar a chave de alice é recusado (mesmo com assinatura válida da chave nova)', r.success === false);
 
-    r = await emit(sMallory, 'register_public_key', { userID: alice, publicKey: evil.publicKey, signature: sig });
+    r = await emit(sMallory, 'register_public_key', { userID: alice, publicKey: evil.publicKey, signature: sig, create: false });
     check('nonce é de uso único (replay do registro falha)', r.success === false);
 
     r = await emit(sBob, 'request_public_key', { targetUserID: alice });
@@ -115,7 +159,7 @@ async function main() {
 
     sCarol = await connect();
     const pending = once(sCarol, 'pending_messages');
-    await login(sCarol, carol, ids.carol);
+    await login(sCarol, carol, ids.carol, { create: false });
     const [msgs, ack] = await pending;
     check('carol recebe a pendente ao reconectar', msgs.length === 1 && msgs[0].messageId === offPkt.messageId);
     if (typeof ack === 'function') ack({ success: true });
@@ -124,7 +168,7 @@ async function main() {
     sCarol.disconnect();
     sCarol = await connect();
     const noPending = never(sCarol, 'pending_messages');
-    await login(sCarol, carol, ids.carol);
+    await login(sCarol, carol, ids.carol, { create: false });
     check('fila vazia depois do ACK', await noPending);
 
     const members = [alice, bob, carol];
@@ -144,6 +188,25 @@ async function main() {
     });
     check('create_group com assinatura de outra chave é recusado', r.success === false);
 
+    // ---- consentimento: convite / aceite ----
+    check('convite: criador aceito, demais convidados',
+        group.memberStatus[alice] === 'accepted' && group.memberStatus[bob] === 'invited' && group.memberStatus[carol] === 'invited');
+    r = await emit(sAlice, 'send_group_encrypted_message',
+        await C.encryptForGroup('antes do aceite', groupID, group.groupKeys, ids.alice.privateKey, alice));
+    check('grupo sem nenhum aceite não encaminha mensagens', r.success === false);
+    r = await emit(sBob, 'send_group_encrypted_message',
+        await C.encryptForGroup('x', groupID, group.groupKeys, ids.bob.privateKey, bob));
+    check('convidado não envia ao grupo antes de aceitar', r.success === false);
+    r = await emit(sBob, 'accept_group_invite', { groupID });
+    check('bob aceita o convite', r.success === true && r.memberStatus[bob] === 'accepted');
+    r = await emit(sAlice, 'send_group_encrypted_message',
+        await C.encryptForGroup('com carol ainda convidada', groupID, group.groupKeys, ids.alice.privateKey, alice));
+    check('bloco para convidada pendente é recusado (GROUP_MEMBERS_CHANGED)', r.success === false && r.code === 'GROUP_MEMBERS_CHANGED');
+    r = await emit(sCarol, 'accept_group_invite', { groupID });
+    check('carol aceita o convite', r.success === true);
+    r = await emit(sCarol, 'accept_group_invite', { groupID });
+    check('aceitar de novo (sem convite pendente) é recusado', r.success === false);
+
     const pBob = once(sBob, 'receive_group_encrypted_message');
     const pCarol = once(sCarol, 'receive_group_encrypted_message');
     const aliceNothing = never(sAlice, 'receive_group_encrypted_message');
@@ -160,6 +223,18 @@ async function main() {
     let domainRejected = false;
     try { await C.decryptGroupAndVerify({ ...gBob, algorithm: 'x' }, ids.bob.privateKey, ids.alice.publicKey, bob); } catch { domainRejected = true; }
     check('algoritmo inesperado é recusado', domainRejected);
+
+    // ---- saída do grupo ----
+    r = await emit(sCarol, 'leave_group', { groupID });
+    check('carol sai do grupo', r.success === true);
+    const carolQuiet = never(sCarol, 'receive_group_encrypted_message');
+    r = await emit(sAlice, 'send_group_encrypted_message',
+        await C.encryptForGroup('sem a carol', groupID, group.groupKeys.filter(k => k.username !== carol), ids.alice.privateKey, alice));
+    check('depois da saída a mensagem vai só para quem ficou', r.success === true && r.delivered === 1);
+    check('quem saiu não recebe mais mensagens do grupo', await carolQuiet);
+    r = await emit(sAlice, 'send_group_encrypted_message',
+        await C.encryptForGroup('com a carol', groupID, group.groupKeys, ids.alice.privateKey, alice));
+    check('bloco para quem saiu é recusado', r.success === false && r.code === 'GROUP_MEMBERS_CHANGED');
 
     const dave = C.createIdentity();
     const sDave = await connect();
@@ -180,7 +255,8 @@ async function main() {
     r = await emit(sBob, 'register_public_key', {
         userID: bob,
         publicKey: rotated.publicKey,
-        signature: C.signRegistration(rotated.privateKey, bob, chBad.nonce),
+        signature: sign(rotated, bob, chBad, false),
+        create: false,
         previousPublicKey: ids.bob.publicKey,
         rotationSignature: C.signKeyRotation(rotated.privateKey, bob, ids.bob.publicKey, rotated.publicKey, chBad.nonce),
     });
@@ -190,7 +266,8 @@ async function main() {
     r = await emit(sBob, 'register_public_key', {
         userID: bob,
         publicKey: rotated.publicKey,
-        signature: C.signRegistration(rotated.privateKey, bob, chRotate.nonce),
+        signature: sign(rotated, bob, chRotate, false),
+        create: false,
         previousPublicKey: ids.bob.publicKey,
         rotationSignature: C.signKeyRotation(ids.bob.privateKey, bob, ids.bob.publicKey, rotated.publicKey, chRotate.nonce),
     });
@@ -204,13 +281,14 @@ async function main() {
     r = await emit(sAlice, 'register_public_key', {
         userID: alice,
         publicKey: aliceNext.publicKey,
-        signature: C.signRegistration(aliceNext.privateKey, alice, chAlice.nonce),
+        signature: sign(aliceNext, alice, chAlice, false),
+        create: false,
         previousPublicKey: ids.alice.publicKey,
         rotationSignature: C.signKeyRotation(ids.alice.privateKey, alice, ids.alice.publicKey, aliceNext.publicKey, chAlice.nonce),
     });
     check('criador de grupo não troca a chave sem recriar o grupo', r.success === false);
 
-    [sAlice, sBob, sCarol, sMallory, sDave, sSpam].forEach(s => s.disconnect());
+    [sAlice, sBob, sCarol, sMallory, sDave, sSpam, sLurker].forEach(s => s.disconnect());
     console.log(failures === 0 ? '\nTodos os testes passaram.' : `\n${failures} teste(s) falharam.`);
     process.exit(failures === 0 ? 0 : 1);
 }

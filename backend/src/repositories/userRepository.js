@@ -36,6 +36,38 @@ async function persistUserPublicKey(userID, publicKey) {
     return result.rows[0] || null;
 }
 
+// Criação atômica: devolve null se o identificador já existe (nunca sobrescreve).
+async function createUser(userID, publicKey) {
+    const result = await pool.query(
+        `
+        INSERT INTO users (
+            user_id, public_key, created_at, updated_at
+        )
+        VALUES ($1, $2, NOW(), NOW())
+        ON CONFLICT (user_id) DO NOTHING
+        RETURNING user_id, public_key
+        `,
+        [userID, publicKey]
+    );
+
+    return result.rows[0] || null;
+}
+
+// Rotação atômica: só troca se a chave gravada ainda for a esperada.
+async function rotateUserKey(userID, previousPublicKey, publicKey) {
+    const result = await pool.query(
+        `
+        UPDATE users
+        SET public_key = $3, updated_at = NOW()
+        WHERE user_id = $1 AND public_key = $2
+        RETURNING user_id, public_key
+        `,
+        [userID, previousPublicKey, publicKey]
+    );
+
+    return result.rows[0] || null;
+}
+
 async function getPersistedPublicKey(userID) {
     const result = await pool.query(
         `
@@ -52,5 +84,7 @@ async function getPersistedPublicKey(userID) {
 module.exports = {
     loadPersistedPublicKeys,
     persistUserPublicKey,
+    createUser,
+    rotateUserKey,
     getPersistedPublicKey,
 };

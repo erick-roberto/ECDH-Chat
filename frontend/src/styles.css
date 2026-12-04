@@ -1007,3 +1007,193 @@ footer {
 .chat-header-avatar.group-avatar {
   border: 1px solid #c9efc2;
 }
+/* ---- Verificação de chaves (fingerprint) e convites de grupo ---- */
+.trust-badge {
+  display: inline-block;
+  margin-top: 2px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  width: fit-content;
+}
+
+.trust-badge.verified {
+  background: var(--green-light);
+  color: var(--green-dark);
+}
+
+.trust-badge.unverified {
+  background: #fff4d6;
+  color: #8a5a00;
+}
+
+.trust-actions {
+  margin-left: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+}
+
+.trust-fingerprint {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+.unverified-tag {
+  color: #8a5a00;
+  font-weight: 600;
+}
+
+.invite-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+
+.invite-item small {
+  color: var(--muted);
+}
+
+/* ---- Tela de login / criação de conta ---- */
+.login-card {
+  width: min(460px, 100%);
+  margin: 32px auto;
+  padding: 24px;
+}
+
+.login-heading {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.login-heading h2 {
+  margin: 0;
+  font-size: 1.35rem;
+}
+
+.login-heading p {
+  margin: 2px 0 0;
+}
+
+.login-tabs {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 16px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+}
+
+.login-tabs .tab {
+  background: transparent;
+  color: var(--muted);
+  padding: 9px 12px;
+}
+
+.login-tabs .tab:hover {
+  background: #e9eef0;
+}
+
+.login-tabs .tab.active {
+  background: var(--surface);
+  color: var(--green-dark);
+  box-shadow: 0 1px 3px rgba(31, 44, 52, 0.15);
+}
+
+.login-form {
+  display: grid;
+  gap: 12px;
+}
+
+.login-form label {
+  display: grid;
+  gap: 6px;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.login-form input:not([type='checkbox']) {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.login-form input:focus-visible,
+.login-tabs .tab:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
+}
+
+.login-form input[aria-invalid='true'] {
+  border-color: #c0392b;
+}
+
+.field-error {
+  margin: -4px 0 0;
+  color: #b3261e;
+  font-size: 0.85rem;
+}
+
+.check-row {
+  grid-template-columns: auto 1fr;
+  align-items: start;
+  font-weight: 400 !important;
+}
+
+.account-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.account-bar .account-name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.account-bar .button-row {
+  margin: 0;
+}
+
+@media (max-width: 520px) {
+  .login-card {
+    margin: 12px auto;
+    padding: 18px;
+  }
+}
+
+.login-heading .brand-mark {
+  background: var(--green);
+  color: #fff;
+}
+
+.key-card .check-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px;
+  align-items: start;
+  font-size: 0.85rem;
+  margin: 8px 0;
+}

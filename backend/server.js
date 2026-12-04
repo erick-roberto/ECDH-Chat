@@ -11,6 +11,7 @@ const {
     testDatabaseConnection,
     loadPersistedPublicKeys,
     loadPersistedGroups,
+    ensureGroupSchema,
 } = require('./src/database');
 
 const PORT = process.env.PORT || 3000;
@@ -38,6 +39,7 @@ setupSocket(io);
 async function startServer() {
     try {
         await testDatabaseConnection();
+        await ensureGroupSchema();
         await loadPersistedPublicKeys();
         await loadPersistedGroups();
 

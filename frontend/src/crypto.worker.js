@@ -1,27 +1,29 @@
 import { encryptForGroup, encryptForRecipient, decryptAndVerify, decryptGroupAndVerify } from './crypto';
 
-self.onmessage = (e) => {
+// As funções de crypto.js são assíncronas (usam crypto.subtle). É obrigatório
+// aguardar (await) o resultado: postMessage de uma Promise lança DataCloneError.
+self.onmessage = async (e) => {
   const { id, method, args } = e.data;
   try {
     let result;
     switch (method) {
       case 'encryptForRecipient':
-        result = encryptForRecipient(...args);
+        result = await encryptForRecipient(...args);
         break;
       case 'encryptForGroup':
-        result = encryptForGroup(...args);
+        result = await encryptForGroup(...args);
         break;
       case 'decryptAndVerify':
-        result = decryptAndVerify(...args);
+        result = await decryptAndVerify(...args);
         break;
       case 'decryptGroupAndVerify':
-        result = decryptGroupAndVerify(...args);
+        result = await decryptGroupAndVerify(...args);
         break;
       default:
         throw new Error('Método criptográfico desconhecido.');
     }
     self.postMessage({ id, success: true, result });
   } catch (error) {
-    self.postMessage({ id, success: false, error: error.message });
+    self.postMessage({ id, success: false, error: error?.message || String(error) });
   }
 };

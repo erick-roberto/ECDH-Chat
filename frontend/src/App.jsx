@@ -4,53 +4,35 @@ import {
   newGroupID, signGroupGrant, verifyGroupGrant, fingerprint, signKeyRotation,
 } from './crypto';
 import { runCrypto } from './workerClient';
-import { saveIdentitySecurely, loadIdentitySecurely, hasSecureIdentity } from './vault';
+import { validatePassword, MIN_PASSWORD_LENGTH } from './vault';
+import {
+  listAccounts, accountExists, hasLegacyVault, createAccount, unlockAccount, removeAccount,
+  changePassword, saveMessages, loadMessages, loadTrust, saveTrust, migrateLegacyAccount,
+  exportBackup, importBackup, validateUserID, normalizeUserID,
+} from './accounts';
+import Login from './Login';
 import { createSocket, emitAck } from './socket';
-import { pinKey, acceptNewKey, alreadySeen } from './keyring';
+import {
+  checkKey, pinKey, acceptNewKey, markVerified, getPin, getVerifiedMap, alreadySeen,
+  attachKeyring, detachKeyring,
+} from './keyring';
 
-const LOCAL_MESSAGES_PREFIX = 'chat-ecc.messages.v2:';
-let messagesSaveQueue = Promise.resolve();
+// Inatividade máxima antes de fechar a sessão (a chave sai da memória).
+const IDLE_LOCK_MS = 15 * 60 * 1000;
 
-async function saveMessagesSecurely(userID, messages, password) {
-  const task = messagesSaveQueue.then(async () => {
-    try {
-      const salt = crypto.getRandomValues(new Uint8Array(16));
-      const iv = crypto.getRandomValues(new Uint8Array(12));
-      const keyMaterial = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), { name: 'PBKDF2' }, false, ['deriveKey']);
-      const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
-      const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(messages)));
-
-      const payload = { salt: Array.from(salt), iv: Array.from(iv), data: Array.from(new Uint8Array(encrypted)) };
-      localStorage.setItem(`${LOCAL_MESSAGES_PREFIX}${userID}`, JSON.stringify(payload));
-    } catch (e) {
-      console.error('Erro ao cifrar mensagens locais:', e);
-    }
-  });
-
-  messagesSaveQueue = task;
-  return task;
+function downloadText(filename, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function loadMessagesSecurely(userID, password) {
-  try {
-    const saved = localStorage.getItem(`${LOCAL_MESSAGES_PREFIX}${userID}`);
-    if (!saved) return [];
-    const payload = JSON.parse(saved);
-    
-    const salt = new Uint8Array(payload.salt);
-    const iv = new Uint8Array(payload.iv);
-    const data = new Uint8Array(payload.data);
-    
-    const keyMaterial = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), { name: 'PBKDF2' }, false, ['deriveKey']);
-    const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
-    const decrypted = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, data);
-    
-    return JSON.parse(new TextDecoder().decode(decrypted));
-  } catch (e) {
-    console.error('Falha ao decifrar histórico local. Senha incorreta ou dados corrompidos.');
-    return [];
-  }
-}
+// Estado de um membro dentro de um grupo ('accepted' | 'invited' | 'left').
+// Grupos antigos, sem esse campo, contam como aceitos.
+const statusIn = (group, userID) => group?.memberStatus?.[userID] ?? 'accepted';
+const countAccepted = group => (group?.members || []).filter(id => statusIn(group, id) === 'accepted').length;
 
 function formatTime(timestamp) {
   if (!timestamp) return '';
@@ -72,9 +54,9 @@ function getLastMessage(messages, userID) {
 export default function App() {
   const socket = useMemo(() => createSocket(), []);
 
-  const [isLocked, setIsLocked] = useState(hasSecureIdentity());
-  const [vaultPassword, setVaultPassword] = useState('');
-  
+  const [accounts, setAccounts] = useState(listAccounts);
+  const [ready, setReady] = useState(false);
+
   const [identity, setIdentity] = useState(null);
   const [userID, setUserID] = useState('');
   const [status, setStatus] = useState('Desconectado');
@@ -84,22 +66,26 @@ export default function App() {
   const [messages, setMessages] = useState([]);
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
-  const [privateImport, setPrivateImport] = useState('');
+  const [backupPasswordInput, setBackupPasswordInput] = useState('');
+  const [wipeOnRotate, setWipeOnRotate] = useState(false);
   const [groupMembers, setGroupMembers] = useState('');
   const [conversationSearch, setConversationSearch] = useState('');
   const [groups, setGroups] = useState([]);
   const [activeGroupID, setActiveGroupID] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [trustVersion, setTrustVersion] = useState(0);
 
   const identityRef = useRef(identity);
   const userRef = useRef(userID);
-  const vaultPasswordRef = useRef(vaultPassword);
+  const sessionRef = useRef(null);
+  const readyRef = useRef(false);
+  const lastActivityRef = useRef(Date.now());
   const groupsRef = useRef(groups);
 
   useEffect(() => { identityRef.current = identity; }, [identity]);
   useEffect(() => { userRef.current = userID; }, [userID]);
-  useEffect(() => { vaultPasswordRef.current = vaultPassword; }, [vaultPassword]);
+  useEffect(() => { readyRef.current = ready; }, [ready]);
   useEffect(() => { groupsRef.current = groups; }, [groups]);
 
   function rememberMessage(message) {
@@ -115,14 +101,16 @@ export default function App() {
         updated = [...previous, message];
       }
 
-      if (currentUserID && vaultPasswordRef.current) {
-        saveMessagesSecurely(currentUserID, updated, vaultPasswordRef.current);
+      if (currentUserID && sessionRef.current) {
+        saveMessages(sessionRef.current, updated);
       }
       return updated;
     });
   }
 
   const targetRef = useRef(target);
+  const verifiedMap = useMemo(() => getVerifiedMap(), [trustVersion]);
+  const targetPin = useMemo(() => (target ? getPin(target) : null), [target, trustVersion]);
   const messageListRef = useRef(null);
   useEffect(() => { targetRef.current = target; }, [target]);
 
@@ -178,7 +166,7 @@ export default function App() {
       if (!reconnected) return;
 
       const me = identityRef.current;
-      if (!me || !vaultPasswordRef.current) return;
+      if (!me || !sessionRef.current || !readyRef.current) return;
 
       try {
         await authenticate(me.userID, me);
@@ -191,19 +179,23 @@ export default function App() {
     socket.on('user_list_update', list => {
       setUsers(Array.isArray(list) ? list.filter(id => id !== userRef.current) : []);
     });
+    socket.on('session_replaced', () => logout('Sua conta entrou em outra sessão. Esta sessão foi encerrada.'));
+    socket.on('conversation_deleted', ({ peerID } = {}) => {
+      if (typeof peerID !== 'string') return;
+      purgeLocalMessages(message => !message.groupID && message.peer === peerID);
+      setNotice(`${peerID} apagou a conversa com você. A cópia local também foi apagada.`);
+    });
     socket.on('receive_encrypted_message', packet => handleIncoming(packet));
     socket.on('receive_group_encrypted_message', packet => handleIncomingGroup(packet));
     socket.on('your_groups', groupList => {
       const accepted = [];
       for (const group of Array.isArray(groupList) ? groupList : []) {
-        if (acceptGroup(group)) accepted.push(group);
+        if (admitGroup(group)) accepted.push(group);
       }
       setGroups(accepted);
     });
-    socket.on('group_created', groupData => {
-      if (!acceptGroup(groupData)) return;
-      setGroups(prev => [...prev.filter(g => g.groupID !== groupData.groupID), groupData]);
-    });
+    socket.on('group_created', groupData => applyGroupUpdate(groupData));
+    socket.on('group_updated', groupData => applyGroupUpdate(groupData));
     socket.on('pending_messages', async (packets, ack) => {
       try {
         await Promise.all(
@@ -223,65 +215,28 @@ export default function App() {
     };
   }, []);
 
-  async function unlockVault(event) {
-    event.preventDefault();
-    setBusy(true);
-    try {
-      const id = await loadIdentitySecurely(vaultPassword);
-      if (!id) throw new Error('Cofre local não encontrado.');
-      setIdentity(id);
-      setUserID(id.userID);
-      const msgs = await loadMessagesSecurely(id.userID, vaultPassword);
-      setMessages(msgs);
-      setIsLocked(false);
-      setNotice('Cofre desbloqueado. Identidade carregada.');
-    } catch (error) {
-      setNotice(error.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function authenticate(id, ident) {
-    const normalizedID = String(id || '').trim();
-    if (!normalizedID) throw new Error('Informe um identificador de usuário.');
-
-    const challenge = await emitAck(socket, 'get_auth_challenge', {});
-    if (!challenge.success || !challenge.nonce) throw new Error('Não foi possível obter o desafio de autenticação.');
-
-    const response = await emitAck(socket, 'register_public_key', {
-      userID: normalizedID,
-      publicKey: ident.publicKey,
-      signature: signRegistration(ident.privateKey, normalizedID, challenge.nonce),
-    });
-
-    if (!response.success) throw new Error(response.message || 'Registro recusado.');
-
-    return normalizedID;
-  }
-
-  async function register(id, ident, password) {
-    const normalizedID = await authenticate(id, ident);
-
-    const next = { ...ident, userID: normalizedID };
-    await saveIdentitySecurely(next, password);
-    
-    setIdentity(next);
-    identityRef.current = next;
-    setUserID(normalizedID);
-    userRef.current = normalizedID;
-    
-    const msgs = await loadMessagesSecurely(normalizedID, password);
-    setMessages(msgs);
-    setIsLocked(false);
-    setNotice('Identidade registrada e guardada em segurança no cofre local.');
-  }
+  // Bloqueio por inatividade: fecha a sessão e apaga a chave da memória.
+  useEffect(() => {
+    if (!ready) return undefined;
+    const touch = () => { lastActivityRef.current = Date.now(); };
+    const events = ['pointerdown', 'keydown', 'touchstart', 'wheel'];
+    events.forEach(name => window.addEventListener(name, touch, { passive: true }));
+    const timer = setInterval(() => {
+      if (Date.now() - lastActivityRef.current > IDLE_LOCK_MS) {
+        logout('Sessão encerrada por inatividade. Entre novamente.');
+      }
+    }, 15000);
+    return () => {
+      events.forEach(name => window.removeEventListener(name, touch));
+      clearInterval(timer);
+    };
+  }, [ready]);
 
   async function ensureConnected() {
     if (socket.connected) return;
     await new Promise((resolve, reject) => {
       const onConnect = () => { cleanup(); resolve(); };
-      const onError = err => { cleanup(); reject(err); };
+      const onError = err => { cleanup(); reject(new Error(`Servidor indisponível: ${err.message}`)); };
       const cleanup = () => { socket.off('connect', onConnect); socket.off('connect_error', onError); };
       socket.once('connect', onConnect);
       socket.once('connect_error', onError);
@@ -289,16 +244,244 @@ export default function App() {
     });
   }
 
-  async function createNewIdentity() {
+  // intent 'create': nome novo (falha se já existe). 'login': conta existente.
+  async function authenticate(id, ident, { create = false } = {}) {
+    const challenge = await emitAck(socket, 'get_auth_challenge', {});
+    if (!challenge.success || !challenge.nonce || !challenge.audience) {
+      throw new Error('Não foi possível obter o desafio de autenticação.');
+    }
+
+    const response = await emitAck(socket, 'register_public_key', {
+      userID: id,
+      publicKey: ident.publicKey,
+      signature: signRegistration(ident.privateKey, id, challenge.nonce, challenge.audience, create ? 'create' : 'login'),
+      create,
+    });
+
+    if (!response.success) {
+      const error = new Error(response.message || 'Autenticação recusada.');
+      error.code = response.code;
+      throw error;
+    }
+    return id;
+  }
+
+  function resetSessionState() {
+    detachKeyring();
+    sessionRef.current = null;
+    identityRef.current = null;
+    userRef.current = '';
+    readyRef.current = false;
+    setReady(false);
+    setIdentity(null);
+    setUserID('');
+    setMessages([]);
+    setGroups([]);
+    setUsers([]);
+    setTarget('');
+    targetRef.current = '';
+    setActiveGroupID('');
+    setDraft('');
+    setCurrentPassword('');
+    setNewPassword('');
+    setBackupPasswordInput('');
+    setWipeOnRotate(false);
+  }
+
+  function logout(reason) {
+    try { socket.disconnect(); } catch { /* já desconectado */ }
+    resetSessionState();
+    setAccounts(listAccounts());
+    setStatus('Desconectado');
+    setNotice(reason || 'Você saiu. A chave foi removida da memória.');
+  }
+
+  // Abre a conta: carrega o histórico e o chaveiro cifrados, autentica no servidor
+  // e só então mostra o chat. Se a autenticação falhar, nada fica na memória.
+  async function enterAccount(session, ident, { create = false } = {}) {
+    const [history, trust] = await Promise.all([loadMessages(session), loadTrust(session)]);
+
+    // Estado preparado ANTES de autenticar: grupos e mensagens pendentes chegam
+    // logo depois do registro e precisam encontrar a identidade carregada.
+    sessionRef.current = session;
+    identityRef.current = ident;
+    userRef.current = ident.userID;
+    attachKeyring(trust, data => { if (sessionRef.current) saveTrust(sessionRef.current, data); });
+    setIdentity(ident);
+    setUserID(ident.userID);
+    setMessages(history);
+    setTrustVersion(v => v + 1);
+
+    try {
+      await ensureConnected();
+      await authenticate(ident.userID, ident, { create });
+    } catch (error) {
+      resetSessionState();
+      throw error;
+    }
+
+    lastActivityRef.current = Date.now();
+    readyRef.current = true;
+    setReady(true);
+    setAccounts(listAccounts());
+  }
+
+  async function handleLogin({ userID: id, password }) {
     setBusy(true);
     try {
-      const id = userID.trim();
-      if (!id) throw new Error('Informe o identificador antes de gerar a identidade.');
-      if (!vaultPassword || vaultPassword.length < 3) throw new Error('Crie uma palavra-passe (min. 3 caracteres).');
+      const idError = validateUserID(id);
+      if (idError) throw new Error(idError);
 
-      await ensureConnected();
-      const ident = createIdentity();
-      await register(id, ident, vaultPassword);
+      let opened;
+      if (accountExists(id)) opened = await unlockAccount(id, password);
+      else if (hasLegacyVault()) {
+        const migrated = await migrateLegacyAccount(id, password);
+        opened = migrated;
+      } else throw new Error('Conta não encontrada neste navegador. Use "Criar conta" ou restaure por backup ou chave privada.');
+
+      try {
+        await enterAccount(opened.session, opened.identity);
+      } catch (error) {
+        // Conta local existe, mas o servidor não a conhece (ex.: banco reiniciado).
+        if (error.code !== 'UNKNOWN_USER') throw error;
+        const again = window.confirm(
+          `A conta "${id}" não existe neste servidor (o banco pode ter sido reiniciado).\n\nRegistrar esta identidade local no servidor agora? Suas conversas antigas no servidor não voltam.`
+        );
+        if (!again) throw error;
+        await enterAccount(opened.session, opened.identity, { create: true });
+      }
+      setNotice(`Bem-vindo, ${id}.`);
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Criação: primeiro o cofre local (a chave nunca fica só na memória) e depois o
+  // servidor. Se o servidor recusar (ex.: nome em uso), o cofre recém-criado é apagado.
+  async function createAndEnter(ident, password) {
+    const session = await createAccount(ident.userID, password, ident);
+    try {
+      await enterAccount(session, ident, { create: true });
+    } catch (error) {
+      removeAccount(ident.userID);
+      setAccounts(listAccounts());
+      throw error;
+    }
+  }
+
+  async function handleCreate({ userID: id, password }) {
+    setBusy(true);
+    try {
+      const idError = validateUserID(id);
+      if (idError) throw new Error(idError);
+      const passwordError = validatePassword(password);
+      if (passwordError) throw new Error(passwordError);
+      if (accountExists(id)) throw new Error('Já existe uma conta com este nome neste navegador. Use "Entrar".');
+
+      await ensureConnected(); // confere o servidor antes de gerar qualquer chave
+      await createAndEnter({ ...createIdentity(), userID: id }, password);
+      setNotice(`Conta "${id}" criada. Faça um backup da sua chave (menu da conta).`);
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Conta que já existe no servidor mas não neste navegador: restaura a chave e
+  // entra (create=false: o servidor confere que a chave é a da conta).
+  async function restoreAndEnter(ident, localPassword) {
+    const idError = validateUserID(ident.userID);
+    if (idError) throw new Error(idError);
+    const passwordError = validatePassword(localPassword);
+    if (passwordError) throw new Error(passwordError);
+    if (accountExists(ident.userID)) throw new Error('Esta conta já existe neste navegador. Use "Entrar".');
+
+    validatePrivateKey(ident.privateKey);
+    const identity = { userID: ident.userID, privateKey: ident.privateKey, publicKey: publicFromPrivate(ident.privateKey) };
+
+    await ensureConnected();
+    const session = await createAccount(identity.userID, localPassword, identity);
+    try {
+      await enterAccount(session, identity, { create: false });
+    } catch (error) {
+      removeAccount(identity.userID);
+      setAccounts(listAccounts());
+      throw error;
+    }
+  }
+
+  async function handleRestoreBackup({ text, backupPassword, localPassword }) {
+    setBusy(true);
+    try {
+      const ident = await importBackup(text, backupPassword);
+      await restoreAndEnter(ident, localPassword);
+      setNotice(`Conta "${ident.userID}" restaurada neste navegador.`);
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRestoreKey({ userID: id, privateKey, localPassword }) {
+    setBusy(true);
+    try {
+      await restoreAndEnter({ userID: id, privateKey: privateKey.trim().toLowerCase() }, localPassword);
+      setNotice(`Conta "${id}" restaurada neste navegador.`);
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Remove mensagens do histórico local (e regrava o cofre cifrado).
+  function purgeLocalMessages(predicate) {
+    setMessages(previous => {
+      const updated = previous.filter(message => !predicate(message));
+      if (sessionRef.current) saveMessages(sessionRef.current, updated);
+      return updated;
+    });
+  }
+
+  // Apaga a conversa no servidor E na tela do outro usuário (se estiver online).
+  async function deleteConversation(peerID) {
+    const ok = window.confirm(
+      `Apagar a conversa com "${peerID}" para os DOIS lados?\n\nSai do servidor, do seu histórico e do histórico de ${peerID} (se ele estiver online agora; se estiver offline, a cópia dele no navegador permanece). Não dá para desfazer.`
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const response = await emitAck(socket, 'delete_conversation', { peerID });
+      if (!response.success) throw new Error(response.message || 'Não foi possível apagar a conversa.');
+      purgeLocalMessages(message => !message.groupID && message.peer === peerID);
+      setNotice(`Conversa com ${peerID} apagada.`);
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function wipeAllHistory() {
+    const response = await emitAck(socket, 'delete_all_history', {});
+    if (!response.success) throw new Error(response.message || 'Não foi possível apagar o histórico.');
+    purgeLocalMessages(() => true);
+    return response;
+  }
+
+  async function deleteAllHistory() {
+    const ok = window.confirm(
+      'Apagar TODO o seu histórico de mensagens?\n\nAs conversas somem do servidor, do seu navegador e da tela dos contatos que estiverem online agora (contatos offline mantêm a cópia local deles). Não dá para desfazer.'
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      await wipeAllHistory();
+      setNotice('Todo o histórico foi apagado.');
     } catch (error) {
       setNotice(error.message);
     } finally {
@@ -309,9 +492,11 @@ export default function App() {
   async function reconnect() {
     setBusy(true);
     try {
-      if (!identity) throw new Error('Desbloqueie o cofre primeiro.');
+      const me = identityRef.current;
+      if (!me) throw new Error('Entre numa conta primeiro.');
       await ensureConnected();
-      await register(userID || identity.userID, identity, vaultPassword);
+      await authenticate(me.userID, me);
+      setNotice('Sessão reautenticada.');
     } catch (error) {
       setNotice(error.message);
     } finally {
@@ -319,17 +504,17 @@ export default function App() {
     }
   }
 
-  async function importIdentity() {
+  async function backupIdentity() {
     setBusy(true);
     try {
-      if (!vaultPassword || vaultPassword.length < 3) throw new Error('Crie uma palavra-passe forte para o cofre.');
-      const privateKey = privateImport.trim().toLowerCase();
-      validatePrivateKey(privateKey);
-      
-      const imported = { privateKey, publicKey: publicFromPrivate(privateKey) };
-      await ensureConnected();
-      await register(userID, imported, vaultPassword);
-      setPrivateImport('');
+      const me = identityRef.current;
+      if (!me) throw new Error('Entre numa conta primeiro.');
+      const passwordError = validatePassword(backupPasswordInput);
+      if (passwordError) throw new Error(passwordError);
+      const file = await exportBackup(me, backupPasswordInput);
+      downloadText(`chat-backup-${me.userID}.json`, file);
+      setBackupPasswordInput('');
+      setNotice('Backup salvo. Guarde o arquivo e a palavra-passe dele em lugares separados.');
     } catch (error) {
       setNotice(error.message);
     } finally {
@@ -340,26 +525,27 @@ export default function App() {
   async function rotateIdentity() {
     setBusy(true);
     try {
-      if (!currentPassword) throw new Error('Introduza a palavra-passe atual do cofre.');
-      if (newPassword.length < 3) throw new Error('A nova palavra-passe deve ter pelo menos 3 caracteres.');
+      if (!currentPassword) throw new Error('Introduza a palavra-passe atual da conta.');
+      const newPasswordError = validatePassword(newPassword);
+      if (newPasswordError) throw new Error(newPasswordError);
 
-      const previous = await loadIdentitySecurely(currentPassword);
-      const activeUserID = identityRef.current?.userID || userID;
+      const activeUserID = identityRef.current?.userID;
+      if (!activeUserID) throw new Error('Entre numa conta primeiro.');
 
-      if (!previous?.userID || previous.userID !== activeUserID) {
-        throw new Error('A palavra-passe atual não corresponde à identidade ativa.');
-      }
+      // Reconfirma a palavra-passe: a troca de chave é uma ação sensível.
+      const { identity: previous } = await unlockAccount(activeUserID, currentPassword);
 
       await ensureConnected();
 
       const challenge = await emitAck(socket, 'get_auth_challenge', {});
-      if (!challenge.success || !challenge.nonce) throw new Error('Não foi possível obter o desafio de autenticação.');
+      if (!challenge.success || !challenge.nonce || !challenge.audience) throw new Error('Não foi possível obter o desafio de autenticação.');
 
       const next = createIdentity();
       const response = await emitAck(socket, 'register_public_key', {
         userID: previous.userID,
         publicKey: next.publicKey,
-        signature: signRegistration(next.privateKey, previous.userID, challenge.nonce),
+        signature: signRegistration(next.privateKey, previous.userID, challenge.nonce, challenge.audience, 'login'),
+        create: false,
         previousPublicKey: previous.publicKey,
         rotationSignature: signKeyRotation(
           previous.privateKey, previous.userID, previous.publicKey, next.publicKey, challenge.nonce
@@ -369,20 +555,24 @@ export default function App() {
       if (!response.success) throw new Error(response.message || 'Troca de chave recusada.');
 
       const updated = { ...next, userID: previous.userID };
-      const history = await loadMessagesSecurely(previous.userID, currentPassword);
-      await saveIdentitySecurely(updated, newPassword);
-      await saveMessagesSecurely(previous.userID, history, newPassword);
+      const nextSession = await changePassword(sessionRef.current, updated, newPassword);
 
+      sessionRef.current = nextSession;
       setIdentity(updated);
       identityRef.current = updated;
-      setUserID(updated.userID);
-      userRef.current = updated.userID;
-      setVaultPassword(newPassword);
-      vaultPasswordRef.current = newPassword;
-      setMessages(history);
       setCurrentPassword('');
       setNewPassword('');
-      setNotice('Chave rotacionada. A chave antiga assinou a nova e o cofre foi atualizado.');
+      let message = 'Chave rotacionada. A chave antiga assinou a nova e o cofre foi atualizado.';
+      if (wipeOnRotate) {
+        try {
+          await wipeAllHistory();
+          message += ' O histórico foi apagado.';
+        } catch (error) {
+          message += ` Mas não foi possível apagar o histórico: ${error.message}`;
+        }
+        setWipeOnRotate(false);
+      }
+      setNotice(message);
     } catch (error) {
       setNotice(error.message);
     } finally {
@@ -390,20 +580,35 @@ export default function App() {
     }
   }
 
-  async function getPeerKey(peerID) {
+  // interactive=true: ação do próprio usuário (ex.: enviar a um contato novo) -> a
+  // chave nova exige confirmação explícita do fingerprint. Em recebimento
+  // automático a chave é fixada como NÃO verificada (e a UI sinaliza isso).
+  async function getPeerKey(peerID, { interactive = false } = {}) {
     const res = await emitAck(socket, 'request_public_key', { targetUserID: peerID });
     if (!res.success) throw new Error(res.message || 'Não foi possível obter a chave pública do usuário.');
 
-    const pin = pinKey(peerID, res.publicKey);
-    
-    if (pin.status === 'new') {
-      setNotice(`Primeiro contato com "${peerID}". Confirme que o fingerprint é: ${fingerprint(res.publicKey)}`);
-    } else if (pin.status === 'changed') {
+    const state = checkKey(peerID, res.publicKey);
+
+    if (state.status === 'new') {
+      if (interactive) {
+        const accept = window.confirm(
+          `Primeiro contato com "${peerID}".\n\nFingerprint da chave recebida do servidor:\n${fingerprint(res.publicKey)}\n\nQuem distribui as chaves é o servidor. Para ter certeza de que esta chave é mesmo de "${peerID}", compare este fingerprint com ele por outro canal (pessoalmente ou por ligação) antes de aceitar.\n\nAceitar esta chave?`
+        );
+        if (!accept) throw new Error(`A chave de ${peerID} não foi aceita.`);
+        pinKey(peerID, res.publicKey);
+        setNotice(`Chave de "${peerID}" aceita, mas ainda NÃO verificada. Compare o fingerprint e use "Marcar como verificado".`);
+      } else {
+        pinKey(peerID, res.publicKey);
+        setNotice(`Contato novo "${peerID}": chave NÃO verificada. Confirme o fingerprint com ele.`);
+      }
+      setTrustVersion(v => v + 1);
+    } else if (state.status === 'changed') {
       const accept = window.confirm(
-        `ATENÇÃO: A chave pública de "${peerID}" mudou!\n\nPode ser um ataque ou o utilizador reinstalou a aplicação.\n\nNovo Fingerprint: ${fingerprint(res.publicKey)}\n\nAceitar nova chave?`
+        `ATENÇÃO: A chave pública de "${peerID}" mudou!${state.verified ? '\n\nEsta chave estava VERIFICADA.' : ''}\n\nPode ser um ataque ou o utilizador reinstalou a aplicação.\n\nNovo Fingerprint: ${fingerprint(res.publicKey)}\n\nAceitar nova chave? (ela voltará a ficar não verificada)`
       );
       if (accept) {
         acceptNewKey(peerID, res.publicKey);
+        setTrustVersion(v => v + 1);
       } else {
         throw new Error(`A chave pública de ${peerID} mudou e a alteração foi rejeitada.`);
       }
@@ -411,22 +616,80 @@ export default function App() {
     return res.publicKey;
   }
 
-  function acceptGroup(group) {
+  function verifyContact(peerID) {
+    const pin = getPin(peerID);
+    if (!pin) return;
+    const ok = window.confirm(
+      `Marcar "${peerID}" como verificado?\n\nFingerprint: ${fingerprint(pin.key)}\n\nSó confirme se você comparou este fingerprint com ${peerID} por outro canal (pessoalmente, ligação...) e ele é idêntico.`
+    );
+    if (!ok) return;
+    markVerified(peerID, pin.key);
+    setTrustVersion(v => v + 1);
+    setNotice(`"${peerID}" marcado como verificado.`);
+  }
+
+  function isGroupShapeValid(group) {
+    const keys = group?.groupKeys;
+    if (!group || !Array.isArray(keys) || !Array.isArray(group.members)) return false;
+    const names = keys.map(item => item.username).sort().join('|');
+    return names === [...group.members].sort().join('|');
+  }
+
+  function myGroupStatus(group) {
+    return statusIn(group, identityRef.current?.userID || userRef.current);
+  }
+
+  // Valida um grupo recebido do servidor. Convite pendente só passa pela
+  // validação estrutural: nenhuma chave é fixada até o usuário aceitar.
+  function admitGroup(group) {
+    const status = myGroupStatus(group);
+    if (status === 'left') return false;
+    if (status === 'invited') return isGroupShapeValid(group);
+    return acceptGroup(group);
+  }
+
+  function applyGroupUpdate(groupData) {
+    if (!groupData || typeof groupData.groupID !== 'string') return;
+    if (myGroupStatus(groupData) === 'left') {
+      setGroups(prev => prev.filter(g => g.groupID !== groupData.groupID));
+      return;
+    }
+    if (!admitGroup(groupData)) return;
+    setGroups(prev => [...prev.filter(g => g.groupID !== groupData.groupID), groupData]);
+  }
+
+  function acceptGroup(group, { interactive = false } = {}) {
     try {
-      const keys = group?.groupKeys;
-      if (!group || !Array.isArray(keys) || !Array.isArray(group.members)) return false;
-      const names = keys.map(item => item.username).sort().join('|');
-      if (names !== [...group.members].sort().join('|')) return false;
+      if (!isGroupShapeValid(group)) return false;
+      const keys = group.groupKeys;
+      const myID = identityRef.current?.userID || userRef.current;
+
+      // Ao aceitar um convite, o usuário confere os fingerprints dos membros novos.
+      const unseen = keys.filter(item => item.username !== myID && checkKey(item.username, item.publicKey).status === 'new');
+      if (interactive && unseen.length > 0) {
+        const list = unseen.map(item => `• ${item.username}: ${fingerprint(item.publicKey)}`).join('\n');
+        const ok = window.confirm(
+          `Este grupo inclui contatos que você ainda não conhece. Confira os fingerprints (idealmente por outro canal):\n\n${list}\n\nAceitar estas chaves?`
+        );
+        if (!ok) {
+          setNotice('Grupo recusado: chaves de contatos novos não confirmadas.');
+          return false;
+        }
+      }
 
       for (const item of keys) {
-        const pin = pinKey(item.username, item.publicKey);
-        if (pin.status === 'changed') {
-          if (item.username === (identityRef.current?.userID || userRef.current)) {
+        const state = checkKey(item.username, item.publicKey);
+        if (state.status === 'new') {
+          pinKey(item.username, item.publicKey);
+          continue;
+        }
+        if (state.status === 'changed') {
+          if (item.username === myID) {
             acceptNewKey(item.username, item.publicKey);
             continue;
           }
           const accept = window.confirm(
-            `A chave pública de "${item.username}" mudou.\n\nNovo Fingerprint: ${fingerprint(item.publicKey)}\n\nAceitar a nova chave no grupo?`
+            `A chave pública de "${item.username}" mudou.${state.verified ? '\n\nEsta chave estava VERIFICADA.' : ''}\n\nNovo Fingerprint: ${fingerprint(item.publicKey)}\n\nAceitar a nova chave no grupo?`
           );
           if (!accept) {
             setNotice(`Grupo recusado: a chave pública de ${item.username} mudou.`);
@@ -435,6 +698,7 @@ export default function App() {
           acceptNewKey(item.username, item.publicKey);
         }
       }
+      setTrustVersion(v => v + 1);
 
       const creatorKey = keys.find(item => item.username === group.createdBy)?.publicKey;
       if (!creatorKey || !verifyGroupGrant(group, creatorKey)) {
@@ -445,6 +709,43 @@ export default function App() {
     } catch (error) {
       setNotice(`Grupo recusado: ${error.message}`);
       return false;
+    }
+  }
+
+  async function acceptInvite(group) {
+    setBusy(true);
+    try {
+      // Valida a assinatura do criador e fixa as chaves só agora, por ação do usuário.
+      if (!acceptGroup(group, { interactive: true })) throw new Error('Convite não aceito: grupo inconsistente ou chaves não confirmadas.');
+      const response = await emitAck(socket, 'accept_group_invite', { groupID: group.groupID });
+      if (!response.success) throw new Error(response.message || 'Não foi possível aceitar o convite.');
+      const { success, ...data } = response;
+      applyGroupUpdate(data);
+      setNotice('Convite aceito.');
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function leaveGroup(group, { decline = false } = {}) {
+    const label = `Grupo ${group.groupID.slice(0, 8)}`;
+    const ok = window.confirm(decline
+      ? `Recusar o convite do ${label}?`
+      : `Sair do ${label}? Você deixará de receber as mensagens dele.`);
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const response = await emitAck(socket, 'leave_group', { groupID: group.groupID });
+      if (!response.success) throw new Error(response.message || 'Não foi possível sair do grupo.');
+      setGroups(prev => prev.filter(g => g.groupID !== group.groupID));
+      if (activeGroupID === group.groupID) setActiveGroupID('');
+      setNotice(decline ? 'Convite recusado.' : 'Você saiu do grupo.');
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -535,7 +836,7 @@ export default function App() {
       if (!recipient || recipient === me.userID) throw new Error('Escolha outro usuário.');
       if (!draft.trim()) throw new Error('Digite uma mensagem.');
 
-      const recipientKey = await getPeerKey(recipient);
+      const recipientKey = await getPeerKey(recipient, { interactive: true });
       const packet = await runCrypto('encryptForRecipient', draft, recipientKey, me.privateKey, me.userID, recipient);
 
       const response = await emitAck(socket, 'send_encrypted_message', packet);
@@ -559,25 +860,42 @@ export default function App() {
     if (!group) throw new Error('Grupo não encontrado nesta sessão.');
     if (!draft.trim()) throw new Error('Digite uma mensagem.');
 
-    for (const item of group.groupKeys) {
-      const pin = pinKey(item.username, item.publicKey);
-      if (pin.status === 'changed') {
+    if (myGroupStatus(group) !== 'accepted') throw new Error('Aceite o convite do grupo antes de enviar mensagens.');
+
+    // Só quem já aceitou o convite recebe a mensagem.
+    const recipients = group.groupKeys.filter(item => statusIn(group, item.username) === 'accepted');
+    if (!recipients.some(item => item.username !== me.userID)) {
+      throw new Error('Ainda ninguém aceitou o convite deste grupo.');
+    }
+
+    for (const item of recipients) {
+      const state = checkKey(item.username, item.publicKey);
+      if (state.status === 'new') {
+        pinKey(item.username, item.publicKey);
+        continue;
+      }
+      if (state.status === 'changed') {
         if (item.username === me.userID) {
           acceptNewKey(item.username, item.publicKey);
           continue;
         }
         const accept = window.confirm(
-          `A chave pública de "${item.username}" mudou.\n\nNovo Fingerprint: ${fingerprint(item.publicKey)}\n\nAceitar a nova chave?`
+          `A chave pública de "${item.username}" mudou.${state.verified ? '\n\nEsta chave estava VERIFICADA.' : ''}\n\nNovo Fingerprint: ${fingerprint(item.publicKey)}\n\nAceitar a nova chave?`
         );
         if (!accept) throw new Error(`A chave pública de ${item.username} mudou e o envio foi cancelado.`);
         acceptNewKey(item.username, item.publicKey);
+        setTrustVersion(v => v + 1);
       }
     }
 
-    const encryptedPacket = await runCrypto('encryptForGroup', draft, group.groupID, group.groupKeys, me.privateKey, me.userID);
+    const encryptedPacket = await runCrypto('encryptForGroup', draft, group.groupID, recipients, me.privateKey, me.userID);
     const response = await emitAck(socket, 'send_group_encrypted_message', encryptedPacket);
-    
-    if (!response.success) throw new Error(response.message || 'Envio recusado.');
+
+    if (!response.success) {
+      // Alguém aceitou/saiu entre o último estado conhecido e o envio: atualiza e pede nova tentativa.
+      if (response.code === 'GROUP_MEMBERS_CHANGED' && response.group) applyGroupUpdate(response.group);
+      throw new Error(response.message || 'Envio recusado.');
+    }
 
     rememberMessage({ id: encryptedPacket.messageId, type: 'group', groupID: group.groupID, peer: me.userID, direction: 'out', text: draft, timestamp: encryptedPacket.sentAt });
     setDraft('');
@@ -588,7 +906,7 @@ export default function App() {
     event.preventDefault();
     setBusy(true);
     try {
-      const members = groupMembers.split(',').map(value => value.trim()).filter(Boolean);
+      const members = groupMembers.split(',').map(normalizeUserID).filter(Boolean);
       const me = identityRef.current;
       if (!me) throw new Error('Desbloqueie ou registe uma identidade primeiro.');
 
@@ -601,7 +919,7 @@ export default function App() {
 
       if (!response.success) throw new Error(response.message || 'Não foi possível criar o grupo.');
 
-      const newGroup = { groupID: response.groupID, members: response.members, groupKeys: response.groupKeys, createdBy: response.createdBy || me.userID, signature: response.signature };
+      const newGroup = { groupID: response.groupID, members: response.members, groupKeys: response.groupKeys, memberStatus: response.memberStatus, createdBy: response.createdBy || me.userID, signature: response.signature };
 
       if (!acceptGroup(newGroup)) throw new Error('Grupo inconsistente.');
 
@@ -610,7 +928,7 @@ export default function App() {
       targetRef.current = '';
       setActiveGroupID(newGroup.groupID);
       setGroupMembers('');
-      setNotice(`Grupo criado.`);
+      setNotice('Grupo criado. Os convidados precisam aceitar o convite antes de receber mensagens.');
     } catch (error) {
       setNotice(error.message);
     } finally {
@@ -644,52 +962,63 @@ export default function App() {
         </div>
       )}
 
+      {!ready ? (
+        <Login
+          accounts={accounts}
+          hasLegacy={hasLegacyVault()}
+          busy={busy}
+          onLogin={handleLogin}
+          onCreate={handleCreate}
+          onRestoreBackup={handleRestoreBackup}
+          onRestoreKey={handleRestoreKey}
+        />
+      ) : (
+      <>
       <section className="panel identity-panel">
-        <div className="section-heading">
-          <div><span className="eyebrow">ETAPA 01</span><h2>Sua identidade</h2></div>
-          <span className="pill">AES-GCM Local · secp256k1</span>
+        <div className="account-bar">
+          <div className="account-name">
+            <span className="avatar">{(identity?.userID || '?').slice(0, 1).toUpperCase()}</span>
+            <div>
+              <span className="key-label">Conectado como</span>
+              <strong>{identity?.userID}</strong>
+            </div>
+          </div>
+          <div className="button-row">
+            <button className="secondary" onClick={reconnect} disabled={busy}>Reconectar</button>
+            <button className="secondary" onClick={() => logout()} disabled={busy}>Sair</button>
+          </div>
         </div>
 
-        {isLocked ? (
-          <form onSubmit={unlockVault} className="identity-grid">
-            <label>Cofre local encontrado. Introduza a palavra-passe:
-              <input type="password" value={vaultPassword} onChange={e => setVaultPassword(e.target.value)} placeholder="Palavra-passe do cofre" />
+        <div className="key-card">
+          <div><span className="key-label">Fingerprint da sua chave (confirme com seus contatos)</span><code>{fingerprint(identity.publicKey)}</code></div>
+          <p className="muted small">
+            Sua chave e o histórico ficam cifrados neste navegador (AES-256-GCM, chave derivada da palavra-passe)
+            e são apagados da memória ao sair ou após 15 minutos sem uso. Isso protege os dados guardados no disco;
+            não protege contra código malicioso que rode nesta página enquanto a conta está aberta.
+          </p>
+          <details className="import-details">
+            <summary>Backup da chave</summary>
+            <p className="muted small">Gera um arquivo cifrado com uma palavra-passe de backup. Sem ele, perder este navegador significa perder a conta.</p>
+            <label>Palavra-passe do backup<input type="password" value={backupPasswordInput} onChange={e => setBackupPasswordInput(e.target.value)} placeholder={`Mínimo ${MIN_PASSWORD_LENGTH} caracteres`} autoComplete="new-password" /></label>
+            <button className="secondary" onClick={backupIdentity} disabled={busy || validatePassword(backupPasswordInput) !== null}>Baixar backup</button>
+          </details>
+          <details className="import-details">
+            <summary>Apagar meu histórico</summary>
+            <p className="muted small">Remove todas as suas mensagens do servidor e deste navegador, e da tela dos contatos que estiverem online. Contatos offline mantêm a cópia local deles.</p>
+            <button className="secondary" onClick={deleteAllHistory} disabled={busy}>Apagar todo o histórico</button>
+          </details>
+          <details className="import-details">
+            <summary>Trocar chave de identidade</summary>
+            <p className="muted">A chave atual assina a nova chave. As mensagens antigas deixam de ser decifráveis e não é possível trocar a chave se você criou grupos.</p>
+            <label>Palavra-passe atual<input type="password" value={currentPassword} onChange={e => setCurrentPassword(e.target.value)} placeholder="Palavra-passe atual" autoComplete="current-password" /></label>
+            <label>Nova palavra-passe<input type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)} placeholder={`Mínimo ${MIN_PASSWORD_LENGTH} caracteres (use uma frase)`} autoComplete="new-password" /></label>
+            <label className="check-row">
+              <input type="checkbox" checked={wipeOnRotate} onChange={e => setWipeOnRotate(e.target.checked)} />
+              <span>Apagar também todo o meu histórico (servidor e contatos online) depois da troca</span>
             </label>
-            <div className="button-row">
-              <button disabled={busy || vaultPassword.length === 0} type="submit">Desbloquear Cofre</button>
-            </div>
-          </form>
-        ) : !identity ? (
-          <>
-            <div className="identity-grid" style={{marginBottom: "15px"}}>
-              <label>Identificador de usuário<input value={userID} onChange={e => setUserID(e.target.value)} placeholder="ex.: alice" maxLength={128} /></label>
-              <label>Criar palavra-passe para o Cofre<input type="password" value={vaultPassword} onChange={e => setVaultPassword(e.target.value)} placeholder="Mínimo 3 caracteres" /></label>
-            </div>
-            <div className="button-row">
-              <button onClick={createNewIdentity} disabled={busy || !userID.trim() || vaultPassword.length < 3}>Gerar identidade encriptada</button>
-            </div>
-            
-            <details className="import-details">
-              <summary>Importar chave privada existente</summary>
-              <label>Chave privada hexadecimal<input value={privateImport} onChange={e => setPrivateImport(e.target.value)} placeholder="64 caracteres hexadecimais" autoComplete="off" /></label>
-              <button className="secondary" onClick={importIdentity} disabled={busy || !privateImport.trim() || vaultPassword.length < 3}>Importar para o cofre</button>
-            </details>
-          </>
-        ) : (
-          <div className="key-card">
-            <div><span className="key-label">Identidade local</span><strong>{identity.userID || userID}</strong></div>
-            <div><span className="key-label">Fingerprint (confirme com seus contatos)</span><code>{fingerprint(identity.publicKey)}</code></div>
-            <p>A sua chave e histórico estão protegidos usando AES-GCM (Proteção contra XSS e exfiltração física).</p>
-            <button className="secondary" onClick={reconnect} disabled={busy}>Reconectar Sessão</button>
-            <details className="import-details">
-              <summary>Trocar chave de identidade</summary>
-              <p className="muted">A chave atual assina a nova chave. As mensagens antigas deixam de ser decifráveis e não é possível trocar a chave se você criou grupos.</p>
-              <label>Palavra-passe atual<input type="password" value={currentPassword} onChange={e => setCurrentPassword(e.target.value)} placeholder="Palavra-passe atual" /></label>
-              <label>Nova palavra-passe<input type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)} placeholder="Mínimo 3 caracteres" /></label>
-              <button className="secondary" onClick={rotateIdentity} disabled={busy || !currentPassword || newPassword.length < 3}>Gerar nova chave</button>
-            </details>
-          </div>
-        )}
+            <button className="secondary" onClick={rotateIdentity} disabled={busy || !currentPassword || validatePassword(newPassword) !== null}>Gerar nova chave</button>
+          </details>
+        </div>
       </section>
 
       <div className="content-grid">
@@ -749,15 +1078,30 @@ export default function App() {
             <div className="section-heading">
               <div><span className="eyebrow">ETAPA 03</span><h2>Grupos</h2></div>
             </div>
-            {groups.length > 0 && (
+            {groups.some(group => myGroupStatus(group) === 'invited') && (
+              <div className="group-conversation-list">
+                <span className="key-label">Convites pendentes</span>
+                {groups.filter(group => myGroupStatus(group) === 'invited').map(group => (
+                  <div key={group.groupID} className="invite-item">
+                    <strong>Grupo {group.groupID.slice(0, 8)}</strong>
+                    <small>Convite de {group.createdBy} · {group.members.length} participantes</small>
+                    <div className="button-row">
+                      <button type="button" className="secondary" disabled={busy} onClick={() => acceptInvite(group)}>Aceitar</button>
+                      <button type="button" className="secondary" disabled={busy} onClick={() => leaveGroup(group, { decline: true })}>Recusar</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {groups.some(group => myGroupStatus(group) === 'accepted') && (
               <div className="group-conversation-list">
                 <span className="key-label">Seus grupos</span>
-                {groups.map(group => (
+                {groups.filter(group => myGroupStatus(group) === 'accepted').map(group => (
                   <button key={group.groupID} type="button" className={`group-conversation-item ${activeGroupID === group.groupID ? 'active' : ''}`} onClick={() => openGroup(group.groupID)}>
                     <span className="group-avatar">G</span>
                     <span className="group-conversation-copy">
                       <strong>Grupo {group.groupID.slice(0, 8)}</strong>
-                      <small>{group.members.length} participantes</small>
+                      <small>{countAccepted(group)} de {group.members.length} participantes aceitaram</small>
                     </span>
                   </button>
                 ))}
@@ -777,13 +1121,34 @@ export default function App() {
                 <span className="conversation-avatar chat-header-avatar group-avatar">G</span>
                 <div className="chat-header-copy">
                   <h2>{groups.find(g => g.groupID === activeGroupID) ? `Grupo ${activeGroupID.slice(0, 8)}` : 'Grupo'}</h2>
-                  <span>{groups.find(g => g.groupID === activeGroupID)?.members.length || 0} participantes</span>
+                  <span>{countAccepted(groups.find(g => g.groupID === activeGroupID))} de {groups.find(g => g.groupID === activeGroupID)?.members.length || 0} participantes aceitaram</span>
                 </div>
+                {groups.find(g => g.groupID === activeGroupID) && (
+                  <button type="button" className="text-button" disabled={busy} onClick={() => leaveGroup(groups.find(g => g.groupID === activeGroupID))}>Sair do grupo</button>
+                )}
               </>
             ) : target ? (
               <>
                 <span className="conversation-avatar chat-header-avatar">{target.slice(0, 1).toUpperCase()}</span>
-                <div className="chat-header-copy"><h2>{target}</h2></div>
+                <div className="chat-header-copy">
+                  <h2>{target}</h2>
+                  {targetPin ? (
+                    <span className={`trust-badge ${targetPin.verified ? 'verified' : 'unverified'}`}>
+                      {targetPin.verified ? '✔ Chave verificada' : '⚠ Chave NÃO verificada'}
+                    </span>
+                  ) : (
+                    <span className="trust-badge unverified">Sem chave fixada: será pedida a confirmação no primeiro envio</span>
+                  )}
+                </div>
+                <button type="button" className="text-button" disabled={busy} onClick={() => deleteConversation(target)}>Apagar conversa para todos</button>
+                {targetPin && (
+                  <div className="trust-actions">
+                    <code className="trust-fingerprint" title="Fingerprint da chave fixada">{fingerprint(targetPin.key)}</code>
+                    {!targetPin.verified && (
+                      <button type="button" className="text-button" onClick={() => verifyContact(target)}>Marcar como verificado</button>
+                    )}
+                  </div>
+                )}
               </>
             ) : (
               <div className="chat-header-copy"><h2>Mensagens diretas</h2><span>Selecione uma conversa para começar</span></div>
@@ -798,7 +1163,7 @@ export default function App() {
             ) : (
               activeMessages.map(message => (
                 <article key={message.id} className={`message ${message.direction}`}>
-                  <span className="message-meta">{message.direction === 'out' ? 'Você' : message.peer} · {formatTime(message.timestamp)}</span>
+                  <span className="message-meta">{message.direction === 'out' ? 'Você' : message.peer} · {formatTime(message.timestamp)}{message.direction === 'in' && verifiedMap[message.peer] !== true && <span className="unverified-tag" title="A chave deste contato ainda não foi verificada"> · ⚠ não verificado</span>}</span>
                   <p>{message.text}</p>
                 </article>
               ))
@@ -806,13 +1171,15 @@ export default function App() {
           </div>
 
           <form className="composer" onSubmit={sendMessage}>
-            <textarea value={draft} onChange={e => setDraft(e.target.value)} placeholder="Digite uma mensagem" rows={3} disabled={(!target && !activeGroupID) || busy || isLocked} />
+            <textarea value={draft} onChange={e => setDraft(e.target.value)} placeholder="Digite uma mensagem" rows={3} disabled={(!target && !activeGroupID) || busy} />
             <div className="composer-footer">
-              <button disabled={busy || (!target && !activeGroupID) || !draft.trim() || isLocked}>Cifrar e enviar ↗</button>
+              <button disabled={busy || (!target && !activeGroupID) || !draft.trim()}>Cifrar e enviar ↗</button>
             </div>
           </form>
         </section>
       </div>
+      </>
+      )}
     </main>
   );
 }

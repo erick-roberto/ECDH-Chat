@@ -3,8 +3,27 @@ const {
     isMessageID, isTimestamp, PROTOCOL_VERSION, DIRECT_ALGORITHM,
     verifySignature, DIRECT_DOMAIN
 } = require('../utils/shared');
-const { persistDirectMessage, markMessagesDelivered, getDirectHistory } = require('../../database');
+const {
+    persistDirectMessage, markMessagesDelivered, getDirectHistory,
+    deleteDirectConversation, deleteAllMessagesOf,
+} = require('../../database');
+const { messageQueue } = require('../../state/runtimeState');
 const { findSocketID } = require('../delivery');
+
+// Tira da fila em memória o que ficou pendente entre os dois.
+function dropQueued(userA, userB) {
+    for (const owner of [userA, userB]) {
+        const queue = messageQueue.get(owner);
+        if (!queue) continue;
+        const other = owner === userA ? userB : userA;
+        messageQueue.set(owner, queue.filter(packet => packet.senderID !== other));
+    }
+}
+
+function notifyDeleted(io, peerID, fromUserID) {
+    const socketID = findSocketID(peerID);
+    if (socketID) io.to(socketID).emit('conversation_deleted', { peerID: fromUserID });
+}
 
 module.exports = function register(socket, io) {
     socket.on('send_encrypted_message', async (payload, callback) => {
@@ -75,6 +94,46 @@ module.exports = function register(socket, io) {
         } catch (error) {
             console.error('Erro ao recuperar histórico:', error.message);
             return reply(callback, { success: false, message: 'Falha ao recuperar histórico.' });
+        }
+    });
+
+    // Apaga a conversa para os DOIS lados. O outro usuário, se estiver online, é
+    // avisado para apagar a cópia local; se estiver offline, a cópia dele no
+    // navegador permanece (o servidor não tem como alcançá-la).
+    socket.on('delete_conversation', async (payload, callback) => {
+        const me = users.get(socket.id);
+        if (!me) return reply(callback, { success: false, message: 'Registre sua chave primeiro.' });
+        if (!allowed(socket)) return reply(callback, { success: false, message: 'Muitas requisições.' });
+
+        const { peerID } = payload || {};
+        if (!isValidID(peerID) || peerID === me.userID) return reply(callback, { success: false, message: 'ID inválido.' });
+
+        try {
+            const deleted = await deleteDirectConversation(me.userID, peerID);
+            dropQueued(me.userID, peerID);
+            notifyDeleted(io, peerID, me.userID);
+            return reply(callback, { success: true, deleted });
+        } catch (error) {
+            console.error('Erro ao apagar conversa:', error.message);
+            return reply(callback, { success: false, message: 'Falha ao apagar a conversa.' });
+        }
+    });
+
+    socket.on('delete_all_history', async (_payload, callback) => {
+        const me = users.get(socket.id);
+        if (!me) return reply(callback, { success: false, message: 'Registre sua chave primeiro.' });
+        if (!allowed(socket)) return reply(callback, { success: false, message: 'Muitas requisições.' });
+
+        try {
+            const { count, peers } = await deleteAllMessagesOf(me.userID);
+            for (const peerID of peers) {
+                dropQueued(me.userID, peerID);
+                notifyDeleted(io, peerID, me.userID);
+            }
+            return reply(callback, { success: true, deleted: count, peers: peers.length });
+        } catch (error) {
+            console.error('Erro ao apagar histórico:', error.message);
+            return reply(callback, { success: false, message: 'Falha ao apagar o histórico.' });
         }
     });
 };

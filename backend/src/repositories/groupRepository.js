@@ -6,6 +6,15 @@ const {
     uuidToCompactHex,
 } = require('../utils/identifiers');
 
+// Migração idempotente: estado de cada membro no grupo (consentimento).
+// Linhas já existentes ficam como 'accepted' (grupos antigos continuam valendo).
+async function ensureGroupSchema() {
+    await pool.query(`
+        ALTER TABLE group_members
+        ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'accepted'
+    `);
+}
+
 async function persistGroup(groupID, group) {
     const databaseGroupID = compactHexToUuid(groupID);
     const client = await pool.connect();
@@ -31,11 +40,11 @@ async function persistGroup(groupID, group) {
             await client.query(
                 `
                 INSERT INTO group_members (
-                    group_id, user_id, joined_at
+                    group_id, user_id, joined_at, status
                 )
-                VALUES ($1::uuid, $2, NOW())
+                VALUES ($1::uuid, $2, NOW(), $3)
                 `,
-                [databaseGroupID, memberID]
+                [databaseGroupID, memberID, group.status?.[memberID] ?? 'accepted']
             );
         }
 
@@ -62,7 +71,8 @@ async function loadPersistedGroups() {
                 g.group_id,
                 g.created_by,
                 g.signature,
-                gm.user_id
+                gm.user_id,
+                gm.status
             FROM groups g
             LEFT JOIN group_members gm
                 ON gm.group_id = g.group_id
@@ -80,11 +90,14 @@ async function loadPersistedGroups() {
                     members: [],
                     createdBy: row.created_by,
                     signature: row.signature,
+                    status: {},
                 });
             }
 
             if (row.user_id) {
-                loadedGroups.get(groupID).members.push(row.user_id);
+                const group = loadedGroups.get(groupID);
+                group.members.push(row.user_id);
+                group.status[row.user_id] = row.status || 'accepted';
             }
         }
 
@@ -105,7 +118,24 @@ async function loadPersistedGroups() {
     }
 }
 
+async function setGroupMemberStatus(groupID, userID, status) {
+    const result = await pool.query(
+        `
+        UPDATE group_members
+        SET status = $3
+        WHERE group_id = $1::uuid
+          AND user_id = $2
+        RETURNING status
+        `,
+        [compactHexToUuid(groupID), userID, status]
+    );
+
+    return result.rowCount === 1;
+}
+
 module.exports = {
+    ensureGroupSchema,
     persistGroup,
     loadPersistedGroups,
+    setGroupMemberStatus,
 };

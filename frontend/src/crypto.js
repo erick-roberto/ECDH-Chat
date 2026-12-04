@@ -1,5 +1,6 @@
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { sha256 } from '@noble/hashes/sha256';
+import { hkdf } from '@noble/hashes/hkdf';
 
 const Point = secp256k1.ProjectivePoint;
 const CURVE_ORDER = secp256k1.CURVE.n;
@@ -26,8 +27,8 @@ function bigintToBytes(n, length) {
   return hexToBytes(n.toString(16).padStart(length * 2, '0'));
 }
 
-const DIRECT_DOMAIN = 'chat-ecc/direct/v3';
-const GROUP_DOMAIN = 'chat-ecc/group/v3';
+const DIRECT_DOMAIN = 'chat-ecc/direct/v4';
+const GROUP_DOMAIN = 'chat-ecc/group/v4';
 const REGISTER_DOMAIN = 'chat-ecc/register/v1';
 const GROUP_GRANT_DOMAIN = 'chat-ecc/group-grant/v1';
 const KEY_ROTATION_DOMAIN = 'chat-ecc/key-rotation/v1';
@@ -70,9 +71,14 @@ export function createIdentity() {
   return { privateKey, publicKey };
 }
 
-export const DIRECT_ALGORITHM = 'Hybrid-ECDHE-AES256GCM-direct-v3';
-export const GROUP_ALGORITHM = 'Hybrid-ECDHE-AES256GCM-group-v3';
-export const PROTOCOL_VERSION = 3;
+export const DIRECT_ALGORITHM = 'Hybrid-ECDHE-HKDF-AES256GCM-direct-v4';
+export const GROUP_ALGORITHM = 'Hybrid-ECDHE-HKDF-AES256GCM-group-v4';
+export const PROTOCOL_VERSION = 4;
+
+// Tamanho do bloco de preenchimento: esconde o comprimento exato da mensagem.
+const PAD_BLOCK = 256;
+const MAX_PLAINTEXT_BYTES = 16 * 1024;
+const WRAPPED_KEY_HEX_LENGTH = (12 + 32 + 16) * 2; // iv + chave + tag, em hex
 
 const directFields = p => [
   p.version, p.algorithm, p.senderID, p.receiverID, p.messageId, p.sentAt, p.ePub, p.iv, p.ciphertext
@@ -81,20 +87,48 @@ const groupFields = p => [
   p.version, p.algorithm, p.groupID, p.senderID, p.receiverID, p.messageId, p.sentAt, p.ePub, p.iv, p.ciphertext, p.wrappedKey
 ];
 
+// Dados autenticados (AAD) do AES-GCM: o cabeçalho fica preso ao texto cifrado,
+// então trocar remetente, destinatário, grupo ou data invalida a decifragem.
+const aad = fields => new TextEncoder().encode(JSON.stringify(fields));
+const directAad = p => aad(['direct', p.version, p.algorithm, p.senderID, p.receiverID, p.messageId, p.sentAt, p.ePub]);
+const groupAad = p => aad(['group', p.version, p.algorithm, p.groupID, p.senderID, p.messageId, p.sentAt, p.ePub]);
+const wrapAad = p => aad(['wrap', p.version, p.algorithm, p.groupID, p.senderID, p.receiverID, p.messageId, p.sentAt, p.ePub]);
+
+// Chave simétrica = HKDF-SHA256(coordenada x do segredo ECDH).
+// O sal inclui as duas chaves públicas e o info identifica o uso (separação de contexto).
+function deriveKey(privateKey, peerPublicHex, ePubHex, recipientPublicHex, usage) {
+  const shared = secp256k1.getSharedSecret(privateKey, hexToBytes(peerPublicHex)).slice(1, 33);
+  const salt = sha256(new Uint8Array([...hexToBytes(ePubHex), ...hexToBytes(recipientPublicHex)]));
+  return hkdf(sha256, shared, salt, `chat-ecc/v4/${usage}`, 32);
+}
+
+async function aesKey(raw, usage) {
+  return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, [usage]);
+}
+
+function pad(text) {
+  const body = new TextEncoder().encode(text);
+  if (body.length > MAX_PLAINTEXT_BYTES) throw new Error('Mensagem grande demais.');
+  const total = Math.ceil((4 + body.length) / PAD_BLOCK) * PAD_BLOCK;
+  const out = new Uint8Array(total);
+  new DataView(out.buffer).setUint32(0, body.length);
+  out.set(body, 4);
+  return out;
+}
+function unpad(bytes) {
+  if (bytes.length < 4 || bytes.length % PAD_BLOCK !== 0) throw new Error('Preenchimento inválido.');
+  const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
+  if (length > bytes.length - 4) throw new Error('Preenchimento inválido.');
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(4, 4 + length));
+}
 
 export async function encryptForRecipient(text, recipientPublicKeyHex, senderPrivateKeyHex, senderID, receiverID) {
   const ePriv = randomScalar();
   const ePub = Point.BASE.multiply(ePriv).toHex(true);
-
-  const sharedSecret = secp256k1.getSharedSecret(bigintToBytes(ePriv, 32), hexToBytes(recipientPublicKeyHex));
-  const aesKeyMaterial = sha256(sharedSecret);
-
-  const cryptoKey = await crypto.subtle.importKey('raw', aesKeyMaterial, { name: 'AES-GCM' }, false, ['encrypt']);
+  const key = await aesKey(deriveKey(bigintToBytes(ePriv, 32), recipientPublicKeyHex, ePub, recipientPublicKeyHex, 'direct'), 'encrypt');
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const encodedText = new TextEncoder().encode(text);
-  const cipherBuffer = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, cryptoKey, encodedText);
 
-  const unsigned = {
+  const header = {
     version: PROTOCOL_VERSION,
     algorithm: DIRECT_ALGORITHM,
     senderID,
@@ -102,10 +136,12 @@ export async function encryptForRecipient(text, recipientPublicKeyHex, senderPri
     messageId: newMessageId(),
     sentAt: Date.now(),
     ePub,
-    iv: bytesToHex(iv),
-    ciphertext: bytesToHex(new Uint8Array(cipherBuffer))
   };
+  const cipherBuffer = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: directAad(header) }, key, pad(text)
+  );
 
+  const unsigned = { ...header, iv: bytesToHex(iv), ciphertext: bytesToHex(new Uint8Array(cipherBuffer)) };
   const signature = signFields(DIRECT_DOMAIN, directFields(unsigned), senderPrivateKeyHex);
   return { ...unsigned, signature };
 }
@@ -114,118 +150,111 @@ export async function decryptAndVerify(packet, recipientPrivateKeyHex, senderPub
   if (!packet || packet.algorithm !== DIRECT_ALGORITHM) throw new Error('Algoritmo direto desconhecido.');
   if (packet.version !== PROTOCOL_VERSION) throw new Error('Versão do pacote não suportada.');
   if (expectedUserID && packet.receiverID !== expectedUserID) throw new Error('A mensagem não foi destinada a este usuário.');
-  
+
   checkEnvelope(packet);
 
   if (!verifyFields(DIRECT_DOMAIN, directFields(packet), packet.signature, senderPublicKeyHex)) {
     throw new Error('Assinatura inválida. Mensagem descartada.');
   }
 
-  const sharedSecret = secp256k1.getSharedSecret(hexToBytes(recipientPrivateKeyHex), hexToBytes(packet.ePub));
-  const aesKeyMaterial = sha256(sharedSecret);
-
-  const cryptoKey = await crypto.subtle.importKey('raw', aesKeyMaterial, { name: 'AES-GCM' }, false, ['decrypt']);
+  const myPublic = publicFromPrivate(recipientPrivateKeyHex);
+  const key = await aesKey(deriveKey(hexToBytes(recipientPrivateKeyHex), packet.ePub, packet.ePub, myPublic, 'direct'), 'decrypt');
   try {
     const plainBuffer = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: hexToBytes(packet.iv) },
-      cryptoKey,
+      { name: 'AES-GCM', iv: hexToBytes(packet.iv), additionalData: directAad(packet) },
+      key,
       hexToBytes(packet.ciphertext)
     );
-    return {
-      plaintext: new TextDecoder('utf-8').decode(plainBuffer),
-      messageId: packet.messageId,
-      sentAt: packet.sentAt
-    };
-  } catch (err) {
+    return { plaintext: unpad(new Uint8Array(plainBuffer)), messageId: packet.messageId, sentAt: packet.sentAt };
+  } catch {
     throw new Error('Falha ao decifrar a mensagem (AES-GCM).');
   }
 }
 
-
 export async function encryptForGroup(text, groupID, recipients, senderPrivateKeyHex, senderID) {
   if (!Array.isArray(recipients) || recipients.length === 0) throw new Error('O grupo está vazio.');
 
-  const messageAesKey = crypto.getRandomValues(new Uint8Array(32));
-  const cryptoKey = await crypto.subtle.importKey('raw', messageAesKey, { name: 'AES-GCM' }, false, ['encrypt']);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const cipherBuffer = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, cryptoKey, new TextEncoder().encode(text));
-  const ciphertextHex = bytesToHex(new Uint8Array(cipherBuffer));
-  const ivHex = bytesToHex(iv);
-
+  const header = {
+    version: PROTOCOL_VERSION, algorithm: GROUP_ALGORITHM, groupID, senderID,
+    messageId: newMessageId(), sentAt: Date.now(),
+  };
   const ePriv = randomScalar();
-  const ePub = Point.BASE.multiply(ePriv).toHex(true);
-  const messageId = newMessageId();
-  const sentAt = Date.now();
+  header.ePub = Point.BASE.multiply(ePriv).toHex(true);
 
-  const encryptedBlocks = recipients
-    .filter(recipient => recipient.username !== senderID)
-    .map(recipient => {
-      const sharedSecret = secp256k1.getSharedSecret(bigintToBytes(ePriv, 32), hexToBytes(recipient.publicKey));
-      const kek = sha256(sharedSecret);
-      
-      const wrappedKey = new Uint8Array(32);
-      for (let i = 0; i < 32; i++) wrappedKey[i] = messageAesKey[i] ^ kek[i];
-      const wrappedKeyHex = bytesToHex(wrappedKey);
+  const messageKey = crypto.getRandomValues(new Uint8Array(32));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipherBuffer = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: groupAad(header) }, await aesKey(messageKey, 'encrypt'), pad(text)
+  );
+  const ivHex = bytesToHex(iv);
+  const ciphertextHex = bytesToHex(new Uint8Array(cipherBuffer));
 
-      const unsigned = {
-        version: PROTOCOL_VERSION, algorithm: GROUP_ALGORITHM, groupID, senderID,
-        receiverID: recipient.username, messageId, sentAt, ePub, iv: ivHex,
-        ciphertext: ciphertextHex, wrappedKey: wrappedKeyHex,
-      };
+  const encryptedBlocks = [];
+  for (const recipient of recipients) {
+    if (recipient.username === senderID) continue;
+    const kek = await aesKey(deriveKey(bigintToBytes(ePriv, 32), recipient.publicKey, header.ePub, recipient.publicKey, 'group-wrap'), 'encrypt');
+    const wrapIv = crypto.getRandomValues(new Uint8Array(12));
+    const wrapped = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: wrapIv, additionalData: wrapAad({ ...header, receiverID: recipient.username }) }, kek, messageKey
+    );
+    const wrappedKeyHex = bytesToHex(wrapIv) + bytesToHex(new Uint8Array(wrapped));
 
-      return {
-        username: recipient.username,
-        wrappedKey: wrappedKeyHex,
-        signature: signFields(GROUP_DOMAIN, groupFields(unsigned), senderPrivateKeyHex),
-      };
+    const unsigned = {
+      ...header, receiverID: recipient.username, iv: ivHex, ciphertext: ciphertextHex, wrappedKey: wrappedKeyHex,
+    };
+    encryptedBlocks.push({
+      username: recipient.username,
+      wrappedKey: wrappedKeyHex,
+      signature: signFields(GROUP_DOMAIN, groupFields(unsigned), senderPrivateKeyHex),
     });
+  }
 
   if (encryptedBlocks.length === 0) throw new Error('Não há outros membros.');
-
-  return {
-    version: PROTOCOL_VERSION, algorithm: GROUP_ALGORITHM, groupID, senderID,
-    messageId, sentAt, ePub, iv: ivHex, ciphertext: ciphertextHex, encryptedBlocks,
-  };
+  return { ...header, iv: ivHex, ciphertext: ciphertextHex, encryptedBlocks };
 }
 
 export async function decryptGroupAndVerify(packet, recipientPrivateKeyHex, senderPublicKeyHex, expectedUserID) {
   if (!packet || packet.algorithm !== GROUP_ALGORITHM) throw new Error('Algoritmo de grupo desconhecido.');
   if (packet.version !== PROTOCOL_VERSION) throw new Error('Versão não suportada.');
   if (expectedUserID && packet.receiverID !== expectedUserID) throw new Error('Mensagem não destinada a você.');
-  
+
   checkEnvelope(packet);
 
   if (!verifyFields(GROUP_DOMAIN, groupFields(packet), packet.signature, senderPublicKeyHex)) {
     throw new Error('Assinatura do grupo inválida.');
   }
+  if (typeof packet.wrappedKey !== 'string' || packet.wrappedKey.length !== WRAPPED_KEY_HEX_LENGTH) {
+    throw new Error('Chave embrulhada inválida.');
+  }
 
-  const sharedSecret = secp256k1.getSharedSecret(hexToBytes(recipientPrivateKeyHex), hexToBytes(packet.ePub));
-  const kek = sha256(sharedSecret);
-  
-  const wrappedKey = hexToBytes(packet.wrappedKey);
-  if (wrappedKey.length !== 32) throw new Error('Chave embrulhada inválida.');
-  const messageAesKey = new Uint8Array(32);
-  for (let i = 0; i < 32; i++) messageAesKey[i] = wrappedKey[i] ^ kek[i];
+  const myPublic = publicFromPrivate(recipientPrivateKeyHex);
+  const kek = await aesKey(deriveKey(hexToBytes(recipientPrivateKeyHex), packet.ePub, packet.ePub, myPublic, 'group-wrap'), 'decrypt');
+  const wrapBytes = hexToBytes(packet.wrappedKey);
+  let messageKey;
+  try {
+    messageKey = new Uint8Array(await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: wrapBytes.slice(0, 12), additionalData: wrapAad(packet) }, kek, wrapBytes.slice(12)
+    ));
+  } catch {
+    throw new Error('Não foi possível abrir a chave da mensagem de grupo.');
+  }
 
-  const cryptoKey = await crypto.subtle.importKey('raw', messageAesKey, { name: 'AES-GCM' }, false, ['decrypt']);
   try {
     const plainBuffer = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: hexToBytes(packet.iv) },
-      cryptoKey,
+      { name: 'AES-GCM', iv: hexToBytes(packet.iv), additionalData: groupAad(packet) },
+      await aesKey(messageKey, 'decrypt'),
       hexToBytes(packet.ciphertext)
     );
-    return {
-      plaintext: new TextDecoder('utf-8').decode(plainBuffer),
-      messageId: packet.messageId,
-      sentAt: packet.sentAt,
-    };
-  } catch(err) {
+    return { plaintext: unpad(new Uint8Array(plainBuffer)), messageId: packet.messageId, sentAt: packet.sentAt };
+  } catch {
     throw new Error('Falha ao decifrar mensagem de grupo (AES-GCM).');
   }
 }
 
-export function signRegistration(privateKeyHex, userID, nonce) {
-  return signFields(REGISTER_DOMAIN, [userID, nonce], privateKeyHex);
+// A assinatura cobre o usuário, o desafio, o servidor (audience) e a intenção:
+// um desafio assinado para "entrar" não serve para "criar conta" e vice-versa.
+export function signRegistration(privateKeyHex, userID, nonce, audience, intent) {
+  return signFields(REGISTER_DOMAIN, [userID, nonce, audience, intent], privateKeyHex);
 }
 export function newGroupID() { return newMessageId(); }
 const sortedMembers = members => [...new Set(members)].sort();

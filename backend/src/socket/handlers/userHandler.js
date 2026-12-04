@@ -1,10 +1,15 @@
-const { publicKeys, allowed, reply, isValidID } = require('../utils/shared');
+const { users, publicKeys, allowed, reply, isValidID } = require('../utils/shared');
 const { getPersistedPublicKey } = require('../../database');
 
 module.exports = function register(socket, io) {
     socket.on('request_public_key', async (payload, callback) => {
         if (!allowed(socket)) {
             return reply(callback, { success: false, message: 'Muitas requisições.' });
+        }
+
+        // O diretório de chaves só é consultável por quem já se autenticou.
+        if (!users.get(socket.id)) {
+            return reply(callback, { success: false, message: 'Registre sua chave pública primeiro.' });
         }
 
         const { targetUserID } = payload || {};

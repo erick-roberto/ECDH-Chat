@@ -1386,3 +1386,13 @@ body.has-log-panel {
   flex: 0 0 auto;
   width: auto;
 }
+
+.log-demo-banner {
+  margin: 0;
+  padding: 6px 14px;
+  background: #fff3cd;
+  color: #7a4b00;
+  border-bottom: 1px solid #f0d58a;
+  font-size: 0.8rem;
+  font-weight: 600;
+}

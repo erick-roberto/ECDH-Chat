@@ -12,7 +12,7 @@ import {
 } from './accounts';
 import Login from './Login';
 import LogPanel from './LogPanel';
-import { log } from './logger';
+import { log, demoSecret, isDemoMode } from './logger';
 import { createSocket, emitAck } from './socket';
 import {
   checkKey, pinKey, acceptNewKey, markVerified, getPin, getVerifiedMap, alreadySeen,
@@ -159,6 +159,9 @@ export default function App() {
   }, [activeMessages, target]);
 
   useEffect(() => {
+    if (isDemoMode()) {
+      log.warn('ui', 'demo_mode', 'MODO DEMONSTRAÇÃO: as chaves privadas aparecem nos logs. Use só com contas de teste; palavras-passe e mensagens continuam ocultas');
+    }
     let hadConnection = false;
 
     socket.on('connect', async () => {
@@ -333,6 +336,10 @@ export default function App() {
     sessionRef.current = session;
     identityRef.current = ident;
     userRef.current = ident.userID;
+    log.info('key', 'key_in_memory', 'Chave privada decifrada do cofre e mantida só na memória desta aba (nunca vai ao servidor); some ao sair ou após 15 min parado', {
+      userID: ident.userID, publicKey: ident.publicKey, fingerprint: fingerprint(ident.publicKey),
+      demoPrivateKey: demoSecret(ident.privateKey),
+    });
     attachKeyring(trust, data => { if (sessionRef.current) saveTrust(sessionRef.current, data); });
     setIdentity(ident);
     setUserID(ident.userID);
@@ -412,6 +419,7 @@ export default function App() {
       const created = createIdentity();
       log.info('key', 'key_generated', 'Par de chaves secp256k1 gerado neste navegador: escalar aleatório de 256 bits (CSPRNG) × ponto gerador G', {
         userID: id, curve: 'secp256k1', publicKey: created.publicKey, fingerprint: fingerprint(created.publicKey),
+        demoPrivateKey: demoSecret(created.privateKey),
       });
       await createAndEnter({ ...created, userID: id }, password);
       setNotice(`Conta "${id}" criada. Faça um backup da sua chave (menu da conta).`);
@@ -435,6 +443,7 @@ export default function App() {
     const identity = { userID: ident.userID, privateKey: ident.privateKey, publicKey: publicFromPrivate(ident.privateKey) };
     log.info('key', 'key_restored', 'Chave privada restaurada; a pública foi recalculada a partir dela (ponto G × privada)', {
       userID: identity.userID, publicKey: identity.publicKey, fingerprint: fingerprint(identity.publicKey),
+      demoPrivateKey: demoSecret(identity.privateKey),
     });
 
     await ensureConnected();
@@ -586,6 +595,7 @@ export default function App() {
       log.info('key', 'rotation_new_key', 'Troca de chave: novo par gerado; a chave ANTIGA vai assinar a nova para provar que quem pede é o dono', {
         userID: previous.userID, oldFingerprint: fingerprint(previous.publicKey), newFingerprint: fingerprint(next.publicKey),
         oldPublicKey: previous.publicKey, newPublicKey: next.publicKey,
+        demoOldPrivateKey: demoSecret(previous.privateKey), demoNewPrivateKey: demoSecret(next.privateKey),
       });
       const response = await emitAck(socket, 'register_public_key', {
         userID: previous.userID,

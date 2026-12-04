@@ -15,6 +15,20 @@
 
 const MAX_ENTRIES = 1000;
 
+// MODO DEMONSTRAÇÃO (desligado por padrão). Com VITE_DEMO_SHOW_PRIVATE_KEYS=true no
+// .env do frontend, as chaves PRIVADAS aparecem nos logs deste navegador, para
+// explicar o funcionamento numa apresentação. Só vale para campos que o código
+// marca de propósito com `demoSecret(...)`. Palavras-passe e texto de mensagens
+// continuam sempre ocultos. Nunca use com contas reais.
+let revealPrivateKeys = false;
+try { revealPrivateKeys = import.meta.env?.VITE_DEMO_SHOW_PRIVATE_KEYS === 'true'; } catch { /* sem ambiente */ }
+export const isDemoMode = () => revealPrivateKeys;
+export function setDemoMode(value) { revealPrivateKeys = Boolean(value); }
+// Devolve o segredo SÓ no modo demonstração. Fora dele devolve undefined: o valor
+// nem chega ao logger.
+export const demoSecret = value => (revealPrivateKeys ? value : undefined);
+const DEMO_FIELD = /^demo(Old|New)?PrivateKey$/;
+
 export const CATEGORIES = {
   vault: 'Cofre',
   key: 'Chaves',
@@ -33,6 +47,7 @@ const HEX = /^[0-9a-f]+$/i;
 const shortHex = value => `${value.slice(0, 8)}…${value.slice(-6)}`;
 
 function sanitizeValue(key, value, depth) {
+  if (revealPrivateKeys && DEMO_FIELD.test(key) && typeof value === 'string') return value;
   if (SECRET_NAME.test(key)) return '[REDACTADO]';
   if (typeof value === 'string') {
     if (CONTENT_NAME.test(key)) {

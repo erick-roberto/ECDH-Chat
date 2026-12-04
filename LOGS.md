@@ -9,11 +9,37 @@ O projeto tem dois registros de eventos que contam, passo a passo, o que acontec
 
 ## O que nunca aparece nos logs
 
-- Chave privada, palavra-passe, palavra-passe do backup e chave do cofre (campos com esses nomes viram `[REDACTADO]`, e o código nem os envia ao logger).
+- Chave privada (exceto no modo demonstração, abaixo), palavra-passe, palavra-passe do backup e chave do cofre. Campos com esses nomes viram `[REDACTADO]`, e o código nem os envia ao logger.
 - Texto das mensagens, nem claro nem cifrado: só o tamanho (`[256 bytes cifrados]`).
 - Chaves públicas, assinaturas e IVs longos aparecem encurtados (`02ab12cd…9f01ee (33 bytes)`). O **fingerprint** completo aparece, no mesmo formato da tela.
 
 Os testes (`npm test` no backend e os testes do frontend) verificam essas garantias.
+
+## Modo demonstração: mostrar a chave privada nos logs
+
+Para apresentar o trabalho, dá para mostrar as chaves **privadas** no painel de logs do navegador. É desligado por padrão e precisa ser ligado de propósito:
+
+1. Crie o arquivo `frontend/.env.local` com `VITE_DEMO_SHOW_PRIVATE_KEYS=true`.
+2. Reinicie o frontend (`npm run dev`). O Vite só lê o arquivo na inicialização.
+3. Abra o painel **Logs**: aparece um aviso amarelo e a linha `demo_mode`.
+
+O que passa a aparecer, e só no navegador:
+
+| Evento | Campo |
+|---|---|
+| `key_generated` (criar conta) | `demoPrivateKey` |
+| `key_in_memory` (ao entrar) | `demoPrivateKey` |
+| `key_restored` (restaurar por backup ou chave) | `demoPrivateKey` |
+| `rotation_new_key` (trocar a chave) | `demoOldPrivateKey` e `demoNewPrivateKey` |
+
+Continuam sempre ocultos: palavras-passe (da conta e do backup), texto das mensagens e o servidor. O **servidor nunca recebe a chave privada**, então o log dele só mostra a pública e o fingerprint. Isso ajuda a demonstrar que a privada não sai do navegador: compare `key_generated` no painel com `key_registered` no terminal do servidor.
+
+Cuidados:
+
+- Use só contas de teste. Quem vir a chave privada assume a conta.
+- Com o modo ligado, a chave também vai para o console do navegador (F12) e para os arquivos baixados do painel.
+- Não deixe o `.env.local` no repositório: confirme que o `.gitignore` do frontend o ignora (o modelo do Vite já ignora `*.local`).
+- Para voltar ao normal, apague a linha (ou o arquivo) e reinicie o frontend.
 
 ## Configuração do servidor
 

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
-  CATEGORIES, getLogs, subscribeLogs, clearLogs, formatEntry, logsToText, logsToJSONL,
+  CATEGORIES, isDemoMode, getLogs, subscribeLogs, clearLogs, formatEntry, logsToText, logsToJSONL,
 } from './logger';
 
 const LEVEL_ORDER = { debug: 0, info: 1, warn: 2, error: 3 };
@@ -94,7 +94,8 @@ export default function LogPanel() {
       <div className="log-head">
         <strong>Logs</strong>
         <span className="muted small">
-          {visible.length} de {entries.length} · só nesta aba, nada é enviado nem gravado · segredos nunca aparecem
+          {visible.length} de {entries.length} · só nesta aba, nada é enviado nem gravado
+          {isDemoMode() ? ' · chaves privadas VISÍVEIS (modo demonstração)' : ' · segredos nunca aparecem'}
         </span>
         <div className="log-actions">
           <button type="button" className="secondary" onClick={copy}>{copied ? 'Copiado' : 'Copiar'}</button>
@@ -104,6 +105,13 @@ export default function LogPanel() {
           <button type="button" className="secondary" onClick={() => setOpen(false)}>Fechar</button>
         </div>
       </div>
+
+      {isDemoMode() && (
+        <p className="log-demo-banner" role="alert">
+          Modo demonstração: as chaves PRIVADAS aparecem nestes logs (e no console do navegador e nos arquivos
+          baixados). Use só com contas de teste e não compartilhe este conteúdo.
+        </p>
+      )}
 
       <div className="log-filters">
         {Object.entries(CATEGORIES).map(([category, label]) => (

@@ -1,5 +1,6 @@
 
 const { pool } = require('../config/database');
+const log = require('../logger');
 const { groups } = require('../state/runtimeState');
 const {
     compactHexToUuid,
@@ -107,7 +108,7 @@ async function loadPersistedGroups() {
             groups.set(groupID, group);
         }
 
-        console.log(`Grupos carregados do PostgreSQL: ${groups.size}`);
+        log.info('server', 'groups_loaded', 'Grupos carregados do PostgreSQL para a memória', { count: groups.size });
     })();
 
     try {

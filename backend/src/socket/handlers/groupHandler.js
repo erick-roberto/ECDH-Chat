@@ -9,6 +9,7 @@ const {
     setGroupMemberStatus, discardPendingGroupMessages,
 } = require('../../database');
 const { findSocketID, groupPublicData } = require('../delivery');
+const log = require('../../logger');
 
 // Avisa todos os membros (exceto quem já saiu) de que o grupo mudou.
 function notifyGroup(io, groupID, group, event) {
@@ -53,10 +54,13 @@ module.exports = function register(socket, io) {
             await persistGroup(groupID, group);
             groups.set(groupID, group);
         } catch (error) {
-            console.error('Erro ao persistir grupo:', error.message);
+            log.error('server', 'error', 'Erro ao persistir grupo', { error: error.message });
             return reply(callback, { success: false, message: 'Falha no banco.' });
         }
         
+        log.info('group', 'group_created', `${creator.userID} criou um grupo (assinatura do criador sobre a lista de membros verificada); os demais ficam convidados`, {
+            groupID, createdBy: creator.userID, status,
+        });
         const data = notifyGroup(io, groupID, group, 'group_created');
         reply(callback, { success: true, ...data });
     });
@@ -80,11 +84,12 @@ module.exports = function register(socket, io) {
                 return reply(callback, { success: false, message: 'Falha ao registrar o aceite.' });
             }
         } catch (error) {
-            console.error('Erro ao aceitar convite:', error.message);
+            log.error('server', 'error', 'Erro ao aceitar convite', { error: error.message });
             return reply(callback, { success: false, message: 'Falha no banco.' });
         }
 
         group.status = { ...group.status, [user.userID]: GROUP_STATUS.ACCEPTED };
+        log.info('group', 'invite_accepted', `${user.userID} aceitou o convite: agora envia e recebe neste grupo`, { groupID, user: user.userID });
         const data = notifyGroup(io, groupID, group, 'group_updated');
         reply(callback, { success: true, ...data });
     });
@@ -110,11 +115,12 @@ module.exports = function register(socket, io) {
             }
             await discardPendingGroupMessages(user.userID, groupID);
         } catch (error) {
-            console.error('Erro ao sair do grupo:', error.message);
+            log.error('server', 'error', 'Erro ao sair do grupo', { error: error.message });
             return reply(callback, { success: false, message: 'Falha no banco.' });
         }
 
         group.status = { ...group.status, [user.userID]: GROUP_STATUS.LEFT };
+        log.info('group', 'group_left', `${user.userID} saiu do grupo ou recusou o convite; mensagens pendentes dele no grupo foram descartadas`, { groupID, user: user.userID });
         notifyGroup(io, groupID, group, 'group_updated');
         reply(callback, { success: true, groupID });
     });
@@ -215,10 +221,15 @@ module.exports = function register(socket, io) {
                     deliveredCount++;
                 } catch (error) { queuedCount++; }
             }
+            log.info('group', 'group_message', `Mensagem de grupo de ${sender.userID}: uma cópia cifrada por membro (a chave da mensagem vai embrulhada para cada um, com assinatura própria)`, {
+                groupID: payload.groupID, from: sender.userID, messageId: payload.messageId,
+                ePub: payload.ePub, ciphertextBytes: payload.ciphertext.length / 2,
+                recipients: expectedRecipients, delivered: deliveredCount, queued: queuedCount,
+            });
             return reply(callback, { success: true, delivered: deliveredCount, queued: queuedCount, failed: 0 });
         } catch (error) {
-            console.error('Erro ao persistir mensagem de grupo:', error.message);
+            log.error('server', 'error', 'Erro ao persistir mensagem de grupo', { error: error.message });
             return reply(callback, { success: false, message: 'Falha no banco.' });
         }
     });
-};
+};

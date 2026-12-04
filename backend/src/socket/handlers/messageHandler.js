@@ -9,6 +9,7 @@ const {
 } = require('../../database');
 const { messageQueue } = require('../../state/runtimeState');
 const { findSocketID } = require('../delivery');
+const log = require('../../logger');
 
 // Tira da fila em memória o que ficou pendente entre os dois.
 function dropQueued(userA, userB) {
@@ -57,6 +58,12 @@ module.exports = function register(socket, io) {
             return reply(callback, { success: false, message: 'Assinatura criptográfica falsificada.' });
         }
 
+        log.info('msg', 'direct_validated', 'Pacote direto válido: estrutura, carimbo de tempo (±5 min) e assinatura ECDSA do remetente conferem', {
+            from: sender.userID, to: payload.receiverID, messageId: payload.messageId,
+            algorithm: payload.algorithm, ePub: payload.ePub, iv: payload.iv,
+            ciphertextBytes: payload.ciphertext.length / 2,
+        });
+
         const packet = {
             type: 'direct', version: payload.version, algorithm: payload.algorithm,
             senderID: sender.userID, receiverID: payload.receiverID, messageId: payload.messageId,
@@ -71,12 +78,18 @@ module.exports = function register(socket, io) {
             if (recipientSocketID) {
                 io.to(recipientSocketID).emit('receive_encrypted_message', packet);
                 await markMessagesDelivered([databaseID], payload.receiverID);
+                log.info('msg', 'direct_delivered', `Mensagem de ${sender.userID} para ${payload.receiverID} gravada cifrada e entregue na hora (o servidor não vê o texto)`, {
+                    messageId: payload.messageId, databaseID,
+                });
                 return reply(callback, { success: true, delivered: true, message: 'Mensagem salva e encaminhada.' });
             }
 
+            log.info('msg', 'direct_queued', `${payload.receiverID} está offline: mensagem de ${sender.userID} guardada cifrada para entrega depois`, {
+                messageId: payload.messageId, databaseID,
+            });
             return reply(callback, { success: true, delivered: false, queued: true, message: 'Na fila offline segura.' });
         } catch (error) {
-            console.error('Erro ao persistir mensagem direta:', error.message);
+            log.error('server', 'error', 'Erro ao persistir mensagem direta', { error: error.message });
             return reply(callback, { success: false, message: 'Falha no banco de dados.' });
         }
     });
@@ -90,9 +103,12 @@ module.exports = function register(socket, io) {
 
         try {
             const history = await getDirectHistory(currentUser.userID, peerID);
+            log.info('msg', 'history_sent', `Histórico cifrado entre ${currentUser.userID} e ${peerID} enviado (o cliente decifra localmente)`, {
+                user: currentUser.userID, peer: peerID, count: history.length,
+            });
             return reply(callback, { success: true, peerID, messages: history });
         } catch (error) {
-            console.error('Erro ao recuperar histórico:', error.message);
+            log.error('server', 'error', 'Erro ao recuperar histórico', { error: error.message });
             return reply(callback, { success: false, message: 'Falha ao recuperar histórico.' });
         }
     });
@@ -110,11 +126,14 @@ module.exports = function register(socket, io) {
 
         try {
             const deleted = await deleteDirectConversation(me.userID, peerID);
+            log.info('msg', 'conversation_deleted', `${me.userID} apagou a conversa com ${peerID} no servidor (para os dois lados)`, {
+                user: me.userID, peer: peerID, deleted, peerNotified: Boolean(findSocketID(peerID)),
+            });
             dropQueued(me.userID, peerID);
             notifyDeleted(io, peerID, me.userID);
             return reply(callback, { success: true, deleted });
         } catch (error) {
-            console.error('Erro ao apagar conversa:', error.message);
+            log.error('server', 'error', 'Erro ao apagar conversa', { error: error.message });
             return reply(callback, { success: false, message: 'Falha ao apagar a conversa.' });
         }
     });
@@ -126,13 +145,16 @@ module.exports = function register(socket, io) {
 
         try {
             const { count, peers } = await deleteAllMessagesOf(me.userID);
+            log.info('msg', 'history_wiped', `${me.userID} apagou todo o histórico no servidor`, {
+                user: me.userID, deleted: count, peers,
+            });
             for (const peerID of peers) {
                 dropQueued(me.userID, peerID);
                 notifyDeleted(io, peerID, me.userID);
             }
             return reply(callback, { success: true, deleted: count, peers: peers.length });
         } catch (error) {
-            console.error('Erro ao apagar histórico:', error.message);
+            log.error('server', 'error', 'Erro ao apagar histórico', { error: error.message });
             return reply(callback, { success: false, message: 'Falha ao apagar o histórico.' });
         }
     });

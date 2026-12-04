@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "nodemon server.js",
     "start": "node server.js",
-    "test": "node --test test/handlers.test.js test/repositories.test.js",
+    "test": "node --test test/handlers.test.js test/repositories.test.js test/logger.test.js",
     "smoke": "node test/smoke.js"
   },
   "dependencies": {

@@ -8,6 +8,7 @@ const {
     createUser, rotateUserKey, getPersistedPublicKey, loadPersistedGroups, discardPendingMessages,
 } = require('../../database');
 const { flushQueue, sendGroupsToUser, findSocketID, groupPublicData } = require('../delivery');
+const log = require('../../logger');
 
 // Encerra outras conexões autenticadas do mesmo usuário: só existe uma sessão ativa
 // por identidade, então uma chave roubada/duplicada é notada pelo dono.
@@ -16,10 +17,13 @@ function replaceOtherSessions(socket, userID) {
         if (socketID === socket.id || user.userID !== userID) continue;
         users.delete(socketID);
         try {
+            log.warn('auth', 'session_replaced', `Sessão anterior de ${userID} encerrada (só existe uma por conta)`, {
+                user: userID, oldSid: socketID, newSid: socket.id,
+            });
             user.socket?.emit('session_replaced', { message: 'Sua conta entrou em outra sessão.' });
             user.socket?.disconnect(true);
         } catch (error) {
-            console.error('Falha ao encerrar sessão anterior:', error.message);
+            log.error('server', 'error', 'Falha ao encerrar sessão anterior', { error: error.message });
         }
     }
 }
@@ -31,6 +35,9 @@ module.exports = function register(socket, io) {
         const nonce = crypto.randomBytes(32).toString('hex');
         socket.data.nonce = nonce;
         socket.data.nonceAt = Date.now();
+        log.info('auth', 'challenge_issued', 'Desafio aleatório de 32 bytes emitido (uso único)', {
+            sid: socket.id, nonce, ttlMs: NONCE_TTL_MS, audience: AUTH_AUDIENCE,
+        });
         reply(callback, { success: true, nonce, audience: AUTH_AUDIENCE });
     });
 
@@ -64,14 +71,21 @@ module.exports = function register(socket, io) {
         socket.data.nonceAt = null;
 
         if (!nonce || !Number.isFinite(nonceAt) || Date.now() - nonceAt > NONCE_TTL_MS) {
+            log.warn('auth', 'challenge_invalid', 'Desafio ausente, já usado ou expirado', { sid: socket.id, userID });
             return reply(callback, { success: false, code: 'CHALLENGE_EXPIRED', message: 'Desafio expirado. Tente novamente.' });
         }
 
         // A assinatura cobre usuário, desafio, servidor e a intenção (criar x entrar).
         const intent = creating ? 'create' : 'login';
         if (!verifySignature(REGISTER_DOMAIN, [userID, nonce, AUTH_AUDIENCE, intent], signature, publicKey)) {
+            log.warn('auth', 'signature_rejected', 'Assinatura do desafio não confere com a chave pública enviada', {
+                userID, intent, publicKey,
+            });
             return reply(callback, { success: false, code: 'BAD_SIGNATURE', message: 'Falha na autenticação do desafio.' });
         }
+        log.info('auth', 'signature_ok', 'Prova de posse da chave privada verificada (ECDSA sobre usuário, desafio, servidor e intenção)', {
+            userID, intent, publicKey, fingerprint: log.fingerprint(publicKey),
+        });
 
         try {
             const existingKey = publicKeys.get(userID) ?? await getPersistedPublicKey(userID);
@@ -86,6 +100,11 @@ module.exports = function register(socket, io) {
                     });
                 }
                 persistedUser = await createUser(userID, publicKey);
+                if (persistedUser) {
+                    log.info('key', 'key_registered', `Conta nova: a chave pública de ${userID} foi gravada (a privada nunca chega ao servidor)`, {
+                        userID, publicKey, fingerprint: log.fingerprint(publicKey),
+                    });
+                }
                 if (!persistedUser) {
                     // Alguém criou o mesmo nome entre a checagem e a gravação.
                     return reply(callback, {
@@ -129,12 +148,24 @@ module.exports = function register(socket, io) {
                         });
                     }
 
+                    log.info('key', 'rotation_verified', 'Troca de chave: a chave ANTIGA assinou a nova (assinatura de rotação válida)', {
+                        userID, oldFingerprint: log.fingerprint(existingKey), newFingerprint: log.fingerprint(publicKey),
+                    });
                     persistedUser = await rotateUserKey(userID, existingKey, publicKey);
+                    if (persistedUser) {
+                        log.info('key', 'key_rotated', `Chave pública de ${userID} substituída no banco (atômico, só se a chave anterior ainda era a registrada)`, {
+                            userID, oldPublicKey: existingKey, newPublicKey: publicKey,
+                            oldFingerprint: log.fingerprint(existingKey), newFingerprint: log.fingerprint(publicKey),
+                        });
+                    }
                     if (!persistedUser) {
                         return reply(callback, { success: false, code: 'KEY_CONFLICT', message: 'A chave da conta mudou durante a operação. Tente novamente.' });
                     }
                 } else {
                     persistedUser = { user_id: userID, public_key: existingKey };
+                    log.info('key', 'key_login', `Login de ${userID}: a chave apresentada é a registrada`, {
+                        userID, fingerprint: log.fingerprint(existingKey),
+                    });
                 }
             }
 
@@ -146,6 +177,9 @@ module.exports = function register(socket, io) {
             // A partir daqui o socket é autenticado e passa a receber presença.
             socket.join(AUTH_ROOM);
 
+            log.info('auth', 'authenticated', `${userID} autenticado (${creating ? 'conta criada' : isRotation ? 'chave trocada' : 'login'}); entrou na sala de presença`, {
+                user: userID, sid: socket.id, online: users.size,
+            });
             reply(callback, { success: true, created: creating });
 
             emitUserList(io);
@@ -154,6 +188,7 @@ module.exports = function register(socket, io) {
 
             if (isRotation) {
                 await discardPendingMessages(userID);
+                log.info('key', 'pending_discarded', 'Mensagens pendentes cifradas para a chave antiga foram descartadas (ninguém consegue mais decifrá-las)', { userID });
 
                 for (const [groupID, group] of groups.entries()) {
                     if (!group.members.includes(userID) || memberStatus(group, userID) === GROUP_STATUS.LEFT) continue;
@@ -169,7 +204,7 @@ module.exports = function register(socket, io) {
 
             flushQueue(socket, userID);
         } catch (error) {
-            console.error('Erro ao persistir usuário:', error.message);
+            log.error('server', 'error', 'Erro ao persistir usuário', { error: error.message });
             return reply(callback, { success: false, message: 'Erro no banco de dados.' });
         }
     });

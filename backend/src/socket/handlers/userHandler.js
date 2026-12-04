@@ -1,5 +1,6 @@
 const { users, publicKeys, allowed, reply, isValidID } = require('../utils/shared');
 const { getPersistedPublicKey } = require('../../database');
+const log = require('../../logger');
 
 module.exports = function register(socket, io) {
     socket.on('request_public_key', async (payload, callback) => {
@@ -21,6 +22,9 @@ module.exports = function register(socket, io) {
         try {
             const cachedKey = publicKeys.get(targetUserID);
             if (cachedKey) {
+                log.info('key', 'key_lookup', `${users.get(socket.id).userID} consultou a chave pública de ${targetUserID} (cache em memória)`, {
+                    asker: users.get(socket.id).userID, target: targetUserID, fingerprint: log.fingerprint(cachedKey),
+                });
                 return reply(callback, { success: true, publicKey: cachedKey });
             }
 
@@ -28,13 +32,16 @@ module.exports = function register(socket, io) {
 
             if (key) {
                 publicKeys.set(targetUserID, key);
+                log.info('key', 'key_lookup', `${users.get(socket.id).userID} consultou a chave pública de ${targetUserID} (banco de dados)`, {
+                    asker: users.get(socket.id).userID, target: targetUserID, fingerprint: log.fingerprint(key),
+                });
                 return reply(callback, { success: true, publicKey: key });
             }
 
             return reply(callback, { success: false, message: `Chave pública não encontrada para ${targetUserID}.` });
         } catch (error) {
-            console.error('Erro ao consultar chave pública:', error.message);
+            log.error('server', 'error', 'Erro ao consultar chave pública', { error: error.message });
             return reply(callback, { success: false, message: 'Não foi possível consultar a chave pública.' });
         }
     });
-};
+};

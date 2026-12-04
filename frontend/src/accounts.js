@@ -14,6 +14,7 @@
 import {
   deriveAesKey, KDF_ITERATIONS, hasSecureIdentity, loadIdentitySecurely, loadMessagesSecurely,
 } from './vault';
+import { log } from './logger';
 
 const ACCOUNTS_KEY = 'chat-ecc.v3.accounts';
 const META = id => `chat-ecc.v3.meta:${id}`;
@@ -103,6 +104,10 @@ export async function createAccount(userID, password, identity) {
   const session = await newSession(userID, password);
   await writeMeta(session, { ...identity, userID });
   addAccount(userID);
+  log.info('vault', 'vault_created', 'Cofre local criado: a palavra-passe passa pelo PBKDF2 e a identidade é cifrada com AES-256-GCM. A palavra-passe NÃO é guardada', {
+    userID, kdf: 'PBKDF2-SHA256', iterations: session.iter, saltBytes: session.salt.length, cipher: 'AES-256-GCM',
+    derivedKeyExtractable: false, storage: `localStorage (chat-ecc.v3.meta:${userID})`,
+  });
   return session;
 }
 
@@ -113,13 +118,16 @@ export async function unlockAccount(userID, password) {
     const session = await newSession(userID, password, meta.iter, fromHex(meta.salt));
     const identity = await open(session, 'identity', meta);
     if (identity?.userID !== userID) throw new Error('identidade inconsistente');
+    log.info('vault', 'vault_unlocked', 'Cofre aberto: a palavra-passe derivou a chave AES (PBKDF2) e o GCM autenticou o conteúdo', { userID, iterations: meta.iter });
     return { session, identity };
   } catch {
+    log.warn('vault', 'vault_unlock_failed', 'Não foi possível abrir o cofre (palavra-passe incorreta ou dados alterados)', { userID });
     throw new Error('Palavra-passe incorreta ou cofre corrompido.');
   }
 }
 
 export function removeAccount(userID) {
+  log.info('vault', 'vault_removed', 'Cofre local da conta removido deste navegador', { userID });
   localStorage.removeItem(META(userID));
   localStorage.removeItem(MESSAGES(userID));
   localStorage.removeItem(TRUST(userID));
@@ -149,6 +157,7 @@ export function saveMessages(session, messages) {
   const task = messageQueue.then(async () => {
     try {
       write(MESSAGES(session.userID), await seal(session, 'messages', messages));
+      log.debug('vault', 'history_saved', 'Histórico local regravado cifrado (novo IV a cada gravação)', { userID: session.userID, messages: messages.length });
     } catch (error) {
       console.error('Erro ao cifrar mensagens locais:', error);
     }
@@ -215,6 +224,7 @@ export async function migrateLegacyAccount(userID, password) {
   const pins = read(LEGACY_PINS) || {};
   const seen = read(LEGACY_SEEN) || [];
 
+  log.info('vault', 'legacy_migration', 'Migrando o cofre do formato antigo para o cofre v3 por conta', { userID, messages: history.length });
   const session = await createAccount(userID, password, legacy);
   try {
     await saveMessages(session, history);
@@ -263,8 +273,10 @@ export async function importBackup(text, backupPassword) {
     );
     const identity = JSON.parse(DECODER.decode(plain));
     if (identity.userID !== file.userID) throw new Error('inconsistente');
+    log.info('key', 'backup_imported', 'Backup decifrado com a palavra-passe informada e conferido (AAD e nome da conta)', { userID: identity.userID, publicKey: identity.publicKey });
     return identity;
   } catch {
+    log.warn('key', 'backup_import_failed', 'Backup recusado: palavra-passe incorreta ou arquivo alterado', { userID: file.userID });
     throw new Error('Palavra-passe do backup incorreta ou arquivo corrompido.');
   }
 }

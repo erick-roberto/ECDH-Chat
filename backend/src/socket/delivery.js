@@ -1,6 +1,7 @@
 const { users, publicKeys, messageQueue, groups } = require('../state/runtimeState');
 const { getPendingMessages, markMessagesDelivered } = require('../database');
 const { memberStatus, GROUP_STATUS } = require('./utils/shared');
+const log = require('../logger');
 
 const ACK_TIMEOUT_MS = 5000;
 const MAX_QUEUE_PER_USER = 500;
@@ -34,6 +35,7 @@ async function flushQueue(socket, userID) {
         const pending = await getPendingMessages(userID);
         if (pending.length === 0) return;
 
+        log.info('msg', 'pending_flush', `Enviando ${pending.length} mensagem(ns) cifrada(s) que ficaram na fila de ${userID}`, { user: userID, count: pending.length });
         const batch = pending.slice(0, MAX_QUEUE_PER_USER);
         const packets = batch.map(item => item.packet);
         const databaseIDs = batch.map(item => item.dbId);
@@ -41,18 +43,18 @@ async function flushQueue(socket, userID) {
         socket.timeout(ACK_TIMEOUT_MS).emit('pending_messages', packets, async (err, response) => {
             if (err) return;
             if (!response || response.success !== true) {
-                console.warn(`O cliente não confirmou o processamento das mensagens de ${userID}.`);
+                log.warn('msg', 'pending_not_acked', 'O cliente não confirmou o processamento das mensagens pendentes', { user: userID });
                 return;
             }
             try {
                 await markMessagesDelivered(databaseIDs, userID);
-                console.log(`Mensagens pendentes confirmadas para ${userID}: ${databaseIDs.length}`);
+                log.info('msg', 'pending_acked', `Mensagens pendentes de ${userID} confirmadas pelo cliente e marcadas como entregues`, { user: userID, count: databaseIDs.length });
             } catch (error) {
-                console.error('Erro ao atualizar mensagens entregues:', error.message);
+                log.error('server', 'error', 'Erro ao atualizar mensagens entregues', { error: error.message });
             }
         });
     } catch (error) {
-        console.error(`Erro ao recuperar mensagens pendentes de ${userID}:`, error.message);
+        log.error('server', 'error', 'Erro ao recuperar mensagens pendentes', { user: userID, error: error.message });
     }
 }
 

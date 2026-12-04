@@ -4,6 +4,8 @@
 // substituídos por dublês (veja `Module._load` abaixo). O que é testado é o código
 // real de src/socket/**; o que NÃO é testado aqui é criptografia real e SQL real
 // (para isso use `npm run smoke` com o servidor e o banco de pé).
+process.env.LOG_FILE = 'false'; // os testes não gravam arquivo de log
+process.env.LOG_LEVEL = process.env.LOG_LEVEL || 'error';
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('module');
@@ -57,12 +59,21 @@ const shared = require('../src/socket/utils/shared');
 const { users, publicKeys, groups, messageQueue } = require('../src/state/runtimeState');
 
 class FakeSocket {
-    constructor(io, id) { this.io = io; this.id = id; this.data = {}; this.handlers = new Map(); this.rooms = new Set(); this.received = []; }
+    constructor(io, id) { this.io = io; this.id = id; this.data = {}; this.handlers = new Map(); this.middlewares = []; this.rooms = new Set(); this.received = []; }
     on(ev, fn) { this.handlers.set(ev, fn); }
     join(room) { this.rooms.add(room); }
     emit(ev, ...args) { this.received.push({ ev, args }); }
     timeout() { return { emit: (ev, ...args) => { const cb = args.pop(); this.received.push({ ev, args }); cb(null, { success: true }); } }; }
-    call(ev, payload) { return new Promise(res => this.handlers.get(ev)(payload, res)); }
+    use(fn) { this.middlewares.push(fn); }
+    // Passa pelos middlewares (como no Socket.IO real) antes de chamar o handler.
+    call(ev, payload) {
+        return new Promise(res => {
+            const packet = [ev, payload, res];
+            let i = 0;
+            const next = () => (i < this.middlewares.length ? this.middlewares[i++](packet, next) : this.handlers.get(ev)(packet[1], packet[2]));
+            next();
+        });
+    }
     events(ev) { return this.received.filter(r => r.ev === ev); }
     disconnect() { this.handlers.get('disconnect')?.(); this.io.sockets.delete(this.id); this.rooms.clear(); }
 }
@@ -450,4 +461,88 @@ test('I6: grupos antigos (sem estado persistido) continuam funcionando como "ace
     assert.equal(sent.success, true, JSON.stringify(sent));
     assert.equal(bob.events('receive_group_encrypted_message').length, 1);
     assert.equal(shared.memberStatus(groups.get(groupID), 'bob'), 'accepted');
+});
+
+
+// ---------- logs: o que é registrado e o que nunca pode aparecer -------------------
+const log = require('../src/logger');
+
+async function captureLogs(fn) {
+    const entries = [];
+    log.setLevel('debug');
+    log.setSink(entry => entries.push(entry));
+    try { await fn(); } finally { log.setSink(null); log.setLevel('error'); }
+    return entries;
+}
+const eventsOf = entries => entries.map(e => `${e.category}.${e.event}`);
+
+test('LOG: criação de conta e login registram desafio, prova de posse e chave (com fingerprint)', async () => {
+    const entries = await captureLogs(async () => {
+        const io = setup();
+        const a = io.connect();
+        await login(a, 'alice');              // cria
+        a.disconnect();
+        await login(io.connect(), 'alice');   // entra
+    });
+    const names = eventsOf(entries);
+    for (const expected of ['auth.challenge_issued', 'auth.signature_ok', 'key.key_registered', 'key.key_login', 'auth.authenticated', 'conn.connected', 'conn.disconnected', 'req.get_auth_challenge']) {
+        assert.ok(names.includes(expected), `faltou ${expected}; houve: ${[...new Set(names)].join(', ')}`);
+    }
+    const registered = entries.find(e => e.event === 'key_registered');
+    assert.match(registered.data.fingerprint, /^([0-9a-f]{4} ){9}[0-9a-f]{4}$/);
+    assert.equal(registered.data.userID, 'alice');
+});
+
+test('LOG: troca de chave registra as duas impressões digitais e o descarte de pendentes', async () => {
+    const entries = await captureLogs(async () => {
+        const io = setup();
+        await login(io.connect(), 'alice');
+        await login(io.connect(), 'alice', {
+            create: false, publicKey: pubOf('f'), previousPublicKey: pubOf('a'), rotationSignature: fakeSig(pubOf('a')),
+        });
+    });
+    const rotated = entries.find(e => e.event === 'key_rotated');
+    assert.ok(rotated, 'key_rotated');
+    assert.notEqual(rotated.data.oldFingerprint, rotated.data.newFingerprint);
+    assert.ok(eventsOf(entries).includes('key.rotation_verified'));
+    assert.ok(eventsOf(entries).includes('key.pending_discarded'));
+    assert.ok(eventsOf(entries).includes('auth.session_replaced'), 'a sessão antiga é encerrada');
+});
+
+test('LOG: falhas de autenticação aparecem com o código, e nada vaza segredo nem conteúdo', async () => {
+    const entries = await captureLogs(async () => {
+        const io = setup();
+        const a = io.connect();
+        await login(a, 'alice');
+        const m = io.connect();
+        await login(m, 'alice', { create: false, publicKey: pubOf('e') });   // KEY_MISMATCH
+        await login(io.connect(), 'alice', { create: true, publicKey: pubOf('d') }); // USERNAME_TAKEN
+    });
+    const refused = entries.filter(e => e.category === 'req' && e.event === 'register_public_key' && e.data.out.success === false);
+    assert.deepEqual(refused.map(e => e.data.out.code).sort(), ['KEY_MISMATCH', 'USERNAME_TAKEN']);
+    const dump = JSON.stringify(entries);
+    assert.doesNotMatch(dump, /privateKey|"password"|plaintext/i);
+});
+
+test('LOG: mensagens e grupos são registrados sem texto, só com metadados', async () => {
+    const entries = await captureLogs(async () => {
+        const { alice, bob, carol } = await threeUsers();
+        const { groupID } = await createGroup(alice, 'alice', ['alice', 'bob', 'carol']);
+        await bob.call('accept_group_invite', { groupID });
+        await carol.call('leave_group', { groupID });
+        await alice.call('send_group_encrypted_message', groupMessage(groupID, 'alice', ['bob']));
+        await alice.call('delete_conversation', { peerID: 'bob' });
+        await alice.call('request_public_key', { targetUserID: 'bob' });
+    });
+    const names = eventsOf(entries);
+    for (const expected of ['group.group_created', 'group.invite_accepted', 'group.group_left', 'group.group_message', 'msg.conversation_deleted', 'key.key_lookup']) {
+        assert.ok(names.includes(expected), `faltou ${expected}`);
+    }
+    const message = entries.find(e => e.event === 'group_message');
+    assert.equal(message.data.ciphertextBytes, 20);
+    assert.deepEqual(message.data.recipients, ['bob']);
+    // O payload bruto do pacote nunca é gravado por inteiro: o texto cifrado vira "[N bytes cifrados]".
+    const sent = entries.find(e => e.category === 'req' && e.event === 'send_group_encrypted_message');
+    assert.match(JSON.stringify(sent.data.in), /bytes cifrados/);
+    assert.doesNotMatch(JSON.stringify(entries), new RegExp(hex('2', 40)));
 });

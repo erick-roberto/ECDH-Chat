@@ -1,5 +1,6 @@
 
 const { pool } = require('../config/database');
+const log = require('../logger');
 const { publicKeys } = require('../state/runtimeState');
 
 async function loadPersistedPublicKeys() {
@@ -14,7 +15,7 @@ async function loadPersistedPublicKeys() {
         publicKeys.set(row.user_id, row.public_key);
     }
 
-    console.log(`Chaves públicas carregadas: ${result.rowCount}`);
+    log.info('server', 'keys_loaded', 'Chaves públicas carregadas do PostgreSQL para a memória', { count: result.rowCount });
 }
 
 async function persistUserPublicKey(userID, publicKey) {

@@ -11,6 +11,8 @@ import {
   exportBackup, importBackup, validateUserID, normalizeUserID,
 } from './accounts';
 import Login from './Login';
+import LogPanel from './LogPanel';
+import { log } from './logger';
 import { createSocket, emitAck } from './socket';
 import {
   checkKey, pinKey, acceptNewKey, markVerified, getPin, getVerifiedMap, alreadySeen,
@@ -161,6 +163,7 @@ export default function App() {
 
     socket.on('connect', async () => {
       setStatus('Conectado');
+      log.info('net', 'connected', 'Conexão com o servidor estabelecida (WebSocket/Socket.IO)', { socketId: socket.id });
       const reconnected = hadConnection;
       hadConnection = true;
       if (!reconnected) return;
@@ -169,19 +172,32 @@ export default function App() {
       if (!me || !sessionRef.current || !readyRef.current) return;
 
       try {
+        log.info('auth', 'auto_reauth', 'Conexão recuperada: autenticando de novo com a mesma chave', { userID: me.userID });
         await authenticate(me.userID, me);
       } catch (error) {
+        log.error('auth', 'auto_reauth_failed', 'Reautenticação automática falhou', { error });
         setNotice(`Reconexão automática falhou: ${error.message}`);
       }
     });
-    socket.on('disconnect', () => setStatus('Desconectado'));
-    socket.on('connect_error', err => setNotice(`Falha de conexão: ${err.message}`));
+    socket.on('disconnect', reason => {
+      setStatus('Desconectado');
+      log.warn('net', 'disconnected', 'Conexão com o servidor encerrada', { reason });
+    });
+    socket.on('connect_error', err => {
+      log.error('net', 'connect_error', 'Falha ao conectar ao servidor', { error: err });
+      setNotice(`Falha de conexão: ${err.message}`);
+    });
     socket.on('user_list_update', list => {
+      log.debug('net', 'presence', 'Lista de usuários online atualizada', { online: Array.isArray(list) ? list.length : 0 });
       setUsers(Array.isArray(list) ? list.filter(id => id !== userRef.current) : []);
     });
-    socket.on('session_replaced', () => logout('Sua conta entrou em outra sessão. Esta sessão foi encerrada.'));
+    socket.on('session_replaced', () => {
+      log.warn('auth', 'session_replaced', 'O servidor encerrou esta sessão: a conta entrou em outro lugar');
+      logout('Sua conta entrou em outra sessão. Esta sessão foi encerrada.');
+    });
     socket.on('conversation_deleted', ({ peerID } = {}) => {
       if (typeof peerID !== 'string') return;
+      log.info('msg', 'peer_deleted_conversation', `${peerID} apagou a conversa; a cópia local também será apagada`, { peerID });
       purgeLocalMessages(message => !message.groupID && message.peer === peerID);
       setNotice(`${peerID} apagou a conversa com você. A cópia local também foi apagada.`);
     });
@@ -197,6 +213,7 @@ export default function App() {
     socket.on('group_created', groupData => applyGroupUpdate(groupData));
     socket.on('group_updated', groupData => applyGroupUpdate(groupData));
     socket.on('pending_messages', async (packets, ack) => {
+      log.info('msg', 'pending_received', 'Mensagens que ficaram na fila offline chegaram; vão ser decifradas e verificadas uma a uma', { count: Array.isArray(packets) ? packets.length : 0 });
       try {
         await Promise.all(
           (packets || []).map(packet =>
@@ -246,10 +263,14 @@ export default function App() {
 
   // intent 'create': nome novo (falha se já existe). 'login': conta existente.
   async function authenticate(id, ident, { create = false } = {}) {
+    log.info('auth', 'auth_start', create ? 'Criando a conta no servidor: pedindo desafio' : 'Entrando no servidor: pedindo desafio', { userID: id, intent: create ? 'create' : 'login' });
     const challenge = await emitAck(socket, 'get_auth_challenge', {});
     if (!challenge.success || !challenge.nonce || !challenge.audience) {
       throw new Error('Não foi possível obter o desafio de autenticação.');
     }
+    log.info('auth', 'challenge_received', 'Desafio recebido; vou assiná-lo com a chave privada (ECDSA). Ela não sai deste navegador', {
+      nonce: challenge.nonce, audience: challenge.audience, publicKey: ident.publicKey, fingerprint: fingerprint(ident.publicKey),
+    });
 
     const response = await emitAck(socket, 'register_public_key', {
       userID: id,
@@ -259,10 +280,12 @@ export default function App() {
     });
 
     if (!response.success) {
+      log.warn('auth', 'auth_refused', 'O servidor recusou a autenticação', { code: response.code, reason: response.message });
       const error = new Error(response.message || 'Autenticação recusada.');
       error.code = response.code;
       throw error;
     }
+    log.info('auth', 'auth_ok', create ? 'Conta criada no servidor e autenticada' : 'Autenticado no servidor', { userID: id });
     return id;
   }
 
@@ -289,6 +312,7 @@ export default function App() {
   }
 
   function logout(reason) {
+    log.info('auth', 'logout', 'Sessão encerrada: chave privada, chave do cofre e histórico removidos da memória; conexão fechada', { reason: reason || 'usuário saiu' });
     try { socket.disconnect(); } catch { /* já desconectado */ }
     resetSessionState();
     setAccounts(listAccounts());
@@ -300,6 +324,9 @@ export default function App() {
   // e só então mostra o chat. Se a autenticação falhar, nada fica na memória.
   async function enterAccount(session, ident, { create = false } = {}) {
     const [history, trust] = await Promise.all([loadMessages(session), loadTrust(session)]);
+    log.info('vault', 'vault_loaded', 'Histórico e chaves fixadas decifrados do cofre local', {
+      userID: ident.userID, messages: history.length, pinnedContacts: Object.keys(trust.pins || {}).length,
+    });
 
     // Estado preparado ANTES de autenticar: grupos e mensagens pendentes chegam
     // logo depois do registro e precisam encontrar a identidade carregada.
@@ -344,6 +371,7 @@ export default function App() {
       } catch (error) {
         // Conta local existe, mas o servidor não a conhece (ex.: banco reiniciado).
         if (error.code !== 'UNKNOWN_USER') throw error;
+        log.warn('auth', 'unknown_on_server', 'A conta existe aqui, mas não no servidor (banco reiniciado?)', { userID: id });
         const again = window.confirm(
           `A conta "${id}" não existe neste servidor (o banco pode ter sido reiniciado).\n\nRegistrar esta identidade local no servidor agora? Suas conversas antigas no servidor não voltam.`
         );
@@ -381,7 +409,11 @@ export default function App() {
       if (accountExists(id)) throw new Error('Já existe uma conta com este nome neste navegador. Use "Entrar".');
 
       await ensureConnected(); // confere o servidor antes de gerar qualquer chave
-      await createAndEnter({ ...createIdentity(), userID: id }, password);
+      const created = createIdentity();
+      log.info('key', 'key_generated', 'Par de chaves secp256k1 gerado neste navegador: escalar aleatório de 256 bits (CSPRNG) × ponto gerador G', {
+        userID: id, curve: 'secp256k1', publicKey: created.publicKey, fingerprint: fingerprint(created.publicKey),
+      });
+      await createAndEnter({ ...created, userID: id }, password);
       setNotice(`Conta "${id}" criada. Faça um backup da sua chave (menu da conta).`);
     } catch (error) {
       setNotice(error.message);
@@ -401,6 +433,9 @@ export default function App() {
 
     validatePrivateKey(ident.privateKey);
     const identity = { userID: ident.userID, privateKey: ident.privateKey, publicKey: publicFromPrivate(ident.privateKey) };
+    log.info('key', 'key_restored', 'Chave privada restaurada; a pública foi recalculada a partir dela (ponto G × privada)', {
+      userID: identity.userID, publicKey: identity.publicKey, fingerprint: fingerprint(identity.publicKey),
+    });
 
     await ensureConnected();
     const session = await createAccount(identity.userID, localPassword, identity);
@@ -455,8 +490,10 @@ export default function App() {
     if (!ok) return;
     setBusy(true);
     try {
+      log.info('msg', 'delete_conversation', `Pedindo ao servidor para apagar a conversa com ${peerID} para os dois lados`, { peerID });
       const response = await emitAck(socket, 'delete_conversation', { peerID });
       if (!response.success) throw new Error(response.message || 'Não foi possível apagar a conversa.');
+      log.info('msg', 'conversation_deleted', 'Conversa apagada no servidor; apagando a cópia local', { peerID, deleted: response.deleted });
       purgeLocalMessages(message => !message.groupID && message.peer === peerID);
       setNotice(`Conversa com ${peerID} apagada.`);
     } catch (error) {
@@ -467,8 +504,10 @@ export default function App() {
   }
 
   async function wipeAllHistory() {
+    log.info('msg', 'delete_all_history', 'Pedindo ao servidor para apagar todo o meu histórico');
     const response = await emitAck(socket, 'delete_all_history', {});
     if (!response.success) throw new Error(response.message || 'Não foi possível apagar o histórico.');
+    log.info('msg', 'history_wiped', 'Histórico apagado no servidor; apagando a cópia local', { deleted: response.deleted, peers: response.peers });
     purgeLocalMessages(() => true);
     return response;
   }
@@ -512,6 +551,9 @@ export default function App() {
       const passwordError = validatePassword(backupPasswordInput);
       if (passwordError) throw new Error(passwordError);
       const file = await exportBackup(me, backupPasswordInput);
+      log.info('key', 'backup_exported', 'Backup gerado: identidade cifrada com AES-256-GCM, chave derivada da palavra-passe do backup (PBKDF2). A palavra-passe não é guardada em lugar nenhum', {
+        userID: me.userID, fileBytes: file.length,
+      });
       downloadText(`chat-backup-${me.userID}.json`, file);
       setBackupPasswordInput('');
       setNotice('Backup salvo. Guarde o arquivo e a palavra-passe dele em lugares separados.');
@@ -541,6 +583,10 @@ export default function App() {
       if (!challenge.success || !challenge.nonce || !challenge.audience) throw new Error('Não foi possível obter o desafio de autenticação.');
 
       const next = createIdentity();
+      log.info('key', 'rotation_new_key', 'Troca de chave: novo par gerado; a chave ANTIGA vai assinar a nova para provar que quem pede é o dono', {
+        userID: previous.userID, oldFingerprint: fingerprint(previous.publicKey), newFingerprint: fingerprint(next.publicKey),
+        oldPublicKey: previous.publicKey, newPublicKey: next.publicKey,
+      });
       const response = await emitAck(socket, 'register_public_key', {
         userID: previous.userID,
         publicKey: next.publicKey,
@@ -552,10 +598,15 @@ export default function App() {
         ),
       });
 
-      if (!response.success) throw new Error(response.message || 'Troca de chave recusada.');
+      if (!response.success) {
+        log.warn('key', 'rotation_refused', 'O servidor recusou a troca de chave', { code: response.code, reason: response.message });
+        throw new Error(response.message || 'Troca de chave recusada.');
+      }
+      log.info('key', 'rotation_accepted', 'Servidor aceitou a nova chave (verificou a assinatura da chave antiga e trocou no banco); mensagens pendentes da chave antiga foram descartadas', { userID: previous.userID });
 
       const updated = { ...next, userID: previous.userID };
       const nextSession = await changePassword(sessionRef.current, updated, newPassword);
+      log.info('vault', 'vault_rewritten', 'Cofre regravado com a chave nova, nova palavra-passe, novo sal e novo IV; histórico e chaves fixadas recifrados', { userID: previous.userID });
 
       sessionRef.current = nextSession;
       setIdentity(updated);
@@ -588,6 +639,9 @@ export default function App() {
     if (!res.success) throw new Error(res.message || 'Não foi possível obter a chave pública do usuário.');
 
     const state = checkKey(peerID, res.publicKey);
+    log.info('trust', 'peer_key_checked', `Chave pública de ${peerID} obtida do servidor e comparada com a fixada neste navegador (TOFU)`, {
+      peerID, status: state.status, verified: Boolean(state.verified), publicKey: res.publicKey, fingerprint: fingerprint(res.publicKey),
+    });
 
     if (state.status === 'new') {
       if (interactive) {
@@ -624,6 +678,7 @@ export default function App() {
     );
     if (!ok) return;
     markVerified(peerID, pin.key);
+    log.info('trust', 'peer_verified', `${peerID} marcado como verificado: o fingerprint foi conferido por outro canal`, { peerID, fingerprint: fingerprint(pin.key) });
     setTrustVersion(v => v + 1);
     setNotice(`"${peerID}" marcado como verificado.`);
   }
@@ -721,6 +776,7 @@ export default function App() {
       if (!response.success) throw new Error(response.message || 'Não foi possível aceitar o convite.');
       const { success, ...data } = response;
       applyGroupUpdate(data);
+      log.info('group', 'invite_accepted', 'Convite aceito: assinatura do criador verificada e chaves dos membros fixadas', { groupID: group.groupID });
       setNotice('Convite aceito.');
     } catch (error) {
       setNotice(error.message);
@@ -740,6 +796,7 @@ export default function App() {
       const response = await emitAck(socket, 'leave_group', { groupID: group.groupID });
       if (!response.success) throw new Error(response.message || 'Não foi possível sair do grupo.');
       setGroups(prev => prev.filter(g => g.groupID !== group.groupID));
+      log.info('group', decline ? 'invite_declined' : 'group_left', decline ? 'Convite recusado' : 'Saí do grupo', { groupID: group.groupID });
       if (activeGroupID === group.groupID) setActiveGroupID('');
       setNotice(decline ? 'Convite recusado.' : 'Você saiu do grupo.');
     } catch (error) {
@@ -763,11 +820,19 @@ export default function App() {
 
       const senderKey = await getPeerKey(packet.senderID);
       const { plaintext, messageId, sentAt } = await runCrypto('decryptAndVerify', packet, me.privateKey, senderKey, me.userID);
+      log.info('msg', 'message_decrypted', `Mensagem de ${packet.senderID} verificada e decifrada: assinatura ECDSA ok → ECDH(minha privada, ePub) → HKDF → AES-256-GCM com AAD ok`, {
+        from: packet.senderID, messageId, ePub: packet.ePub, ciphertext: packet.ciphertext, plaintextChars: plaintext.length,
+        source: fromHistory ? 'histórico' : queued ? 'fila offline' : 'tempo real',
+      });
 
-      if (!fromHistory && alreadySeen(messageId)) return;
+      if (!fromHistory && alreadySeen(messageId)) {
+        log.warn('msg', 'replay_ignored', 'Mensagem repetida (mesmo messageId) ignorada', { messageId });
+        return;
+      }
 
       rememberMessage({ id: messageId, direction: 'in', peer: packet.senderID, text: plaintext, timestamp: sentAt, queued });
     } catch (error) {
+      log.error('msg', 'message_rejected', 'Mensagem descartada', { from: packet?.senderID, messageId: packet?.messageId, reason: error.message, fromHistory });
       if (!fromHistory) setNotice(`Mensagem rejeitada: ${error.message}`);
       if (queued) throw error;
     }
@@ -809,11 +874,15 @@ export default function App() {
 
       const senderKey = await getPeerKey(packet.senderID);
       const { plaintext, messageId, sentAt } = await runCrypto('decryptGroupAndVerify', packet, me.privateKey, senderKey, me.userID);
+      log.info('group', 'group_message_decrypted', `Mensagem de grupo de ${packet.senderID} verificada e decifrada: chave da mensagem desembrulhada (AES-GCM) e texto decifrado`, {
+        groupID: packet.groupID, from: packet.senderID, messageId, ePub: packet.ePub, wrappedKey: packet.wrappedKey, ciphertext: packet.ciphertext, plaintextChars: plaintext.length,
+      });
 
       if (alreadySeen(`${packet.groupID}:${messageId}`)) return;
 
       rememberMessage({ id: messageId, type: 'group', groupID: packet.groupID, peer: packet.senderID, direction: 'in', text: plaintext, timestamp: sentAt });
     } catch (error) {
+      log.error('group', 'group_message_rejected', 'Mensagem de grupo descartada', { groupID: packet?.groupID, from: packet?.senderID, reason: error.message });
       setNotice(`Mensagem de grupo rejeitada: ${error.message}`);
       if (isPending) throw error;
     }
@@ -838,9 +907,14 @@ export default function App() {
 
       const recipientKey = await getPeerKey(recipient, { interactive: true });
       const packet = await runCrypto('encryptForRecipient', draft, recipientKey, me.privateKey, me.userID, recipient);
+      log.info('msg', 'message_encrypted', `Mensagem para ${recipient} cifrada: chave efêmera → ECDH com a pública dele → HKDF-SHA256 → AES-256-GCM (texto preenchido em blocos de 256 bytes, cabeçalho como AAD) → assinada com ECDSA`, {
+        to: recipient, messageId: packet.messageId, algorithm: packet.algorithm, ePub: packet.ePub, iv: packet.iv,
+        ciphertext: packet.ciphertext, signature: packet.signature, plaintextChars: draft.length,
+      });
 
       const response = await emitAck(socket, 'send_encrypted_message', packet);
       if (!response.success) throw new Error(response.message || 'Envio recusado.');
+      log.info('msg', 'message_sent', response.delivered ? 'Servidor entregou na hora' : 'Destinatário offline: servidor guardou cifrada na fila', { to: recipient, messageId: packet.messageId, delivered: Boolean(response.delivered) });
 
       rememberMessage({ id: packet.messageId, direction: 'out', peer: recipient, text: draft, timestamp: packet.sentAt });
       setDraft('');
@@ -889,6 +963,10 @@ export default function App() {
     }
 
     const encryptedPacket = await runCrypto('encryptForGroup', draft, group.groupID, recipients, me.privateKey, me.userID);
+    log.info('group', 'group_message_encrypted', 'Mensagem de grupo cifrada UMA vez com uma chave aleatória; essa chave é embrulhada (AES-GCM, derivada por ECDH) para cada membro e cada cópia é assinada', {
+      groupID: group.groupID, messageId: encryptedPacket.messageId, ePub: encryptedPacket.ePub, ciphertext: encryptedPacket.ciphertext,
+      recipients: (encryptedPacket.encryptedBlocks || []).map(block => block.username), plaintextChars: draft.length,
+    });
     const response = await emitAck(socket, 'send_group_encrypted_message', encryptedPacket);
 
     if (!response.success) {
@@ -897,6 +975,7 @@ export default function App() {
       throw new Error(response.message || 'Envio recusado.');
     }
 
+    log.info('group', 'group_message_sent', 'Servidor aceitou a mensagem de grupo', { groupID: group.groupID, delivered: response.delivered, queued: response.queued });
     rememberMessage({ id: encryptedPacket.messageId, type: 'group', groupID: group.groupID, peer: me.userID, direction: 'out', text: draft, timestamp: encryptedPacket.sentAt });
     setDraft('');
     setNotice(`Mensagem de grupo encaminhada.`);
@@ -912,12 +991,14 @@ export default function App() {
 
       const allMembers = [...new Set([me.userID, ...members])];
       const newID = newGroupID();
+      log.info('group', 'group_create', 'Criando grupo: a lista de membros é assinada com a minha chave (ECDSA) para que ninguém possa alterá-la', { groupID: newID, members: allMembers });
 
       const response = await emitAck(socket, 'create_group', {
         groupID: newID, members: allMembers, signature: signGroupGrant(me.privateKey, newID, allMembers, me.userID),
       });
 
       if (!response.success) throw new Error(response.message || 'Não foi possível criar o grupo.');
+      log.info('group', 'group_created', 'Grupo criado; os convidados precisam aceitar antes de enviar ou receber', { groupID: response.groupID, memberStatus: response.memberStatus });
 
       const newGroup = { groupID: response.groupID, members: response.members, groupKeys: response.groupKeys, memberStatus: response.memberStatus, createdBy: response.createdBy || me.userID, signature: response.signature };
 
@@ -1180,6 +1261,7 @@ export default function App() {
       </div>
       </>
       )}
+      <LogPanel />
     </main>
   );
-}
+}

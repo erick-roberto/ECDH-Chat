@@ -9,6 +9,8 @@
 //  - verified: true só depois de o usuário comparar o fingerprint com o contato
 //              por outro canal (presencialmente, ligação...) e confirmar na UI.
 // Uma chave nova ou alterada NUNCA nasce verificada.
+import { log } from './logger';
+
 const MAX_SEEN = 2000;
 
 let pins = {};
@@ -60,12 +62,16 @@ export function checkKey(userID, publicKey) {
 export function pinKey(userID, publicKey) {
   if (!normalize(pins[userID])) {
     pins[userID] = { key: publicKey, verified: false };
+    log.info('trust', 'key_pinned', `Chave de ${userID} fixada neste navegador (primeiro contato, ainda não verificada)`, { userID, publicKey });
     changed();
   }
 }
 
 // O usuário aceitou uma chave diferente: a verificação anterior deixa de valer.
 export function acceptNewKey(userID, publicKey) {
+  log.warn('trust', 'key_changed_accepted', `Nova chave de ${userID} aceita pelo usuário; a verificação anterior deixa de valer`, {
+    userID, oldPublicKey: pins[userID]?.key, newPublicKey: publicKey,
+  });
   pins[userID] = { key: publicKey, verified: false };
   changed();
 }
@@ -74,6 +80,7 @@ export function markVerified(userID, publicKey) {
   const pin = normalize(pins[userID]);
   if (!pin || pin.key !== publicKey) return false;
   pins[userID] = { key: pin.key, verified: true };
+  log.info('trust', 'key_verified', `Chave de ${userID} marcada como verificada`, { userID, publicKey: pin.key });
   changed();
   return true;
 }
@@ -87,6 +94,7 @@ export function getVerifiedMap() {
 }
 
 export function forgetPin(userID) {
+  log.info('trust', 'key_forgotten', `Chave fixada de ${userID} esquecida`, { userID });
   delete pins[userID];
   changed();
 }

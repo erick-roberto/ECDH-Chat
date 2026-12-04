@@ -1,6 +1,8 @@
 // Testa o que a camada de repositório ENVIA ao Postgres (texto SQL e parâmetros)
 // e como ela interpreta as linhas devolvidas, usando um `pool` simulado.
 // NÃO valida o SQL contra um Postgres real: rode `npm run smoke` com o banco de pé.
+process.env.LOG_FILE = 'false'; // os testes não gravam arquivo de log
+process.env.LOG_LEVEL = process.env.LOG_LEVEL || 'error';
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('module');

@@ -2,6 +2,7 @@
 require('dotenv').config();
 
 const { Pool } = require('pg');
+const log = require('../logger');
 
 const pool = new Pool({
     host: process.env.DB_HOST,
@@ -18,10 +19,7 @@ const pool = new Pool({
 });
 
 pool.on('error', error => {
-    console.error(
-        'Erro inesperado no pool PostgreSQL:',
-        error.message
-    );
+    log.error('server', 'db_pool_error', 'Erro inesperado no pool PostgreSQL', { error: error.message });
 });
 
 async function testDatabaseConnection() {
@@ -32,10 +30,10 @@ async function testDatabaseConnection() {
             NOW() AS server_time
     `);
 
-    console.log('Conexão PostgreSQL estabelecida.');
-    console.log('Banco:', result.rows[0].database);
-    console.log('Usuário:', result.rows[0].username);
-    console.log('Horário do servidor:', result.rows[0].server_time);
+    log.info('server', 'db_connected', 'Conexão PostgreSQL estabelecida', {
+        database: result.rows[0].database, dbUser: result.rows[0].username,
+        serverTime: result.rows[0].server_time,
+    });
 }
 
 module.exports = { pool, testDatabaseConnection };

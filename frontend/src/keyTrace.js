@@ -1,5 +1,5 @@
 import { explainKeyDerivation, scalarCost } from './crypto';
-import { log, demoSecret, isDemoMode } from './logger';
+import { log, demoSecret, isDemoMode, isLogsEnabled } from './logger';
 
 // Registra, passo a passo, como a chave pública nasce da chave privada
 // (secp256k1). Os valores da curva e da chave pública são públicos e aparecem
@@ -8,6 +8,7 @@ import { log, demoSecret, isDemoMode } from './logger';
 //
 // origin: 'random' (chave nova, sorteada aqui) ou 'restored' (veio de backup/entrada).
 export function logKeyDerivation(userID, privateKey, origin = 'random') {
+  if (!isLogsEnabled()) return; // logs desligados: nem calcula o passo a passo
   try {
     const t = explainKeyDerivation(privateKey);
     const cost = isDemoMode() ? scalarCost(privateKey) : undefined; // depende da privada: só no modo demonstração

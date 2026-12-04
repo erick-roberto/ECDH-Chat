@@ -15,18 +15,36 @@
 
 const MAX_ENTRIES = 1000;
 
-// MODO DEMONSTRAÇÃO (desligado por padrão). Com VITE_DEMO_SHOW_PRIVATE_KEYS=true no
-// .env do frontend, as chaves PRIVADAS aparecem nos logs deste navegador, para
-// explicar o funcionamento numa apresentação. Só vale para campos que o código
-// marca de propósito com `demoSecret(...)`. Palavras-passe e texto de mensagens
-// continuam sempre ocultos. Nunca use com contas reais.
-let revealPrivateKeys = false;
-try { revealPrivateKeys = import.meta.env?.VITE_DEMO_SHOW_PRIVATE_KEYS === 'true'; } catch { /* sem ambiente */ }
-export const isDemoMode = () => revealPrivateKeys;
+// LOGS LIGADOS/DESLIGADOS. Desligados por padrão: sem o botão "Logs", sem registrar
+// nada e sem espelhar no console. Para ligar, no .env do frontend:
+//   VITE_ENABLE_LOGS=true
+// (reinicie o `npm run dev`; o Vite só lê o .env na inicialização).
+//
+// MODO DEMONSTRAÇÃO (também desligado por padrão). Com VITE_DEMO_SHOW_PRIVATE_KEYS=true
+// as chaves PRIVADAS aparecem nos logs deste navegador, para explicar o funcionamento
+// numa apresentação, e isso já liga os logs. Só vale para campos que o código marca
+// de propósito com `demoSecret(...)`. Palavras-passe e texto de mensagens continuam
+// sempre ocultos. Nunca use com contas reais.
+// VITE_ENABLE_LOGS=false desliga tudo, inclusive o modo demonstração.
+let envLogs;
+let envDemo = false;
+try {
+  envLogs = import.meta.env?.VITE_ENABLE_LOGS;
+  envDemo = import.meta.env?.VITE_DEMO_SHOW_PRIVATE_KEYS === 'true';
+} catch { /* sem ambiente */ }
+let logsEnabled = envLogs === 'false' ? false : envLogs === 'true' || envDemo;
+let revealPrivateKeys = logsEnabled && envDemo;
+
+export const isLogsEnabled = () => logsEnabled;
+export function setLogsEnabled(value) {
+  logsEnabled = Boolean(value);
+  if (!logsEnabled) revealPrivateKeys = false; // sem logs não há o que revelar
+}
+export const isDemoMode = () => logsEnabled && revealPrivateKeys;
 export function setDemoMode(value) { revealPrivateKeys = Boolean(value); }
 // Devolve o segredo SÓ no modo demonstração. Fora dele devolve undefined: o valor
 // nem chega ao logger.
-export const demoSecret = value => (revealPrivateKeys ? value : undefined);
+export const demoSecret = value => (isDemoMode() ? value : undefined);
 const DEMO_FIELD = /^demo(Old|New)?PrivateKey$/;
 
 export const CATEGORIES = {
@@ -46,7 +64,13 @@ const HEX = /^[0-9a-f]+$/i;
 
 const shortHex = value => `${value.slice(0, 8)}…${value.slice(-6)}`;
 
+// Campos `math*` carregam VALORES PÚBLICOS de cálculo (parâmetros da curva, ponto
+// gerador, chave pública, hash). Saem inteiros, sem o encurtamento de hexadecimais.
+// Nunca use este prefixo com algo secreto (o nome com "priv" continua oculto).
+const MATH_FIELD = /^math(?!.*priv)/i;
+
 function sanitizeValue(key, value, depth) {
+  if (MATH_FIELD.test(key) && typeof value === 'string') return value;
   if (revealPrivateKeys && DEMO_FIELD.test(key) && typeof value === 'string') return value;
   if (SECRET_NAME.test(key)) return '[REDACTADO]';
   if (typeof value === 'string') {
@@ -75,7 +99,9 @@ export function sanitize(data, depth = 0) {
   }
   if (typeof data !== 'object') return sanitizeValue('', data, depth);
   const out = {};
-  for (const [key, value] of Object.entries(data)) out[key] = sanitizeValue(key, value, depth);
+  for (const [key, value] of Object.entries(data)) {
+    if (value !== undefined) out[key] = sanitizeValue(key, value, depth); // campos vazios (ex.: modo demonstração desligado) nem aparecem
+  }
   return out;
 }
 
@@ -91,6 +117,7 @@ function emit() {
 }
 
 function write(level, category, event, message, data) {
+  if (!logsEnabled) return null; // desligado: nada é montado, guardado nem impresso
   const entry = {
     id: ++counter,
     time: new Date().toISOString(),

@@ -282,6 +282,36 @@ export function validatePrivateKey(hex) {
   }
   return true;
 }
+// Passo a passo do cálculo da chave pública, para os logs didáticos. Devolve SÓ
+// valores públicos (curva, ponto gerador, chave pública, hash). A chave privada
+// entra apenas como entrada e não é devolvida.
+export function explainKeyDerivation(privateKeyHex) {
+  validatePrivateKey(privateKeyHex);
+  const d = BigInt('0x' + privateKeyHex);
+  const p = secp256k1.CURVE.p;
+  const hex = value => value.toString(16).padStart(64, '0');
+  const G = Point.BASE.toAffine();
+  const Q = Point.BASE.multiply(d).toAffine();
+  const compressed = Point.BASE.multiply(d).toHex(true);
+  const mod = value => ((value % p) + p) % p;
+  return {
+    curve: 'secp256k1',
+    p: hex(p), n: hex(CURVE_ORDER), a: '0', b: '7',
+    Gx: hex(G.x), Gy: hex(G.y),
+    Qx: hex(Q.x), Qy: hex(Q.y),
+    onCurve: mod(Q.y * Q.y - Q.x * Q.x * Q.x - 7n) === 0n,
+    yParity: Q.y % 2n === 0n ? 'par' : 'ímpar',
+    prefix: compressed.slice(0, 2),
+    compressed,
+    sha256: bytesToHex(sha256(hexToBytes(compressed))),
+    fingerprint: fingerprint(compressed),
+  };
+}
+// Só para o modo demonstração: quantas operações a multiplicação d × G faz.
+export function scalarCost(privateKeyHex) {
+  const bits = BigInt('0x' + privateKeyHex).toString(2);
+  return { bits: bits.length, doublings: bits.length - 1, additions: [...bits].filter(b => b === '1').length - 1 };
+}
 export function publicFromPrivate(hex) {
   validatePrivateKey(hex);
   return Point.BASE.multiply(BigInt('0x' + hex)).toHex(true);

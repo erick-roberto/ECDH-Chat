@@ -5,7 +5,27 @@ O projeto tem dois registros de eventos que contam, passo a passo, o que acontec
 | Onde | Como ver | Onde fica |
 |---|---|---|
 | **Servidor** | Terminal do `npm start` / `npm run dev` | Também em `backend/logs/chat-ecc.log` (uma linha JSON por evento) |
-| **Navegador** | Botão **Logs** no canto inferior direito da tela | Só na memória da aba (últimas 1000 linhas); some ao recarregar |
+| **Navegador** | Botão **Logs** no canto inferior direito da tela (precisa ligar, veja abaixo) | Só na memória da aba (últimas 1000 linhas); some ao recarregar |
+
+## Ligar e desligar os logs do navegador
+
+Os logs do navegador vêm **desligados**: sem botão, sem registro e sem mensagens no console. Para ligar, coloque em `frontend/.env` (copie de `frontend/.env.example`):
+
+```
+VITE_ENABLE_LOGS=true
+```
+
+Depois reinicie o `npm run dev`, porque o Vite só lê o `.env` ao iniciar. Para desligar, apague a linha (ou use `false`) e reinicie.
+
+| `VITE_ENABLE_LOGS` | `VITE_DEMO_SHOW_PRIVATE_KEYS` | Resultado |
+|---|---|---|
+| ausente | ausente | Logs desligados |
+| `true` | ausente | Botão **Logs** e registro, sem chaves privadas |
+| ausente | `true` | Logs ligados **com** chaves privadas (o modo demonstração liga os logs) |
+| `true` | `true` | Igual à linha anterior |
+| `false` | qualquer | Tudo desligado (o `false` vale mais que o modo demonstração) |
+
+O `.gitignore` do frontend já ignora `.env` e `.env.*` (só o `.env.example` vai para o repositório), então essas variáveis não são commitadas. Os logs do servidor são independentes: seguem `LOG_LEVEL` e `LOG_FILE`.
 
 ## O que nunca aparece nos logs
 
@@ -19,7 +39,7 @@ Os testes (`npm test` no backend e os testes do frontend) verificam essas garant
 
 Para apresentar o trabalho, dá para mostrar as chaves **privadas** no painel de logs do navegador. É desligado por padrão e precisa ser ligado de propósito:
 
-1. Crie o arquivo `frontend/.env.local` com `VITE_DEMO_SHOW_PRIVATE_KEYS=true`.
+1. Em `frontend/.env`, acrescente `VITE_DEMO_SHOW_PRIVATE_KEYS=true` (isso já liga os logs; `VITE_ENABLE_LOGS` não é necessário).
 2. Reinicie o frontend (`npm run dev`). O Vite só lê o arquivo na inicialização.
 3. Abra o painel **Logs**: aparece um aviso amarelo e a linha `demo_mode`.
 
@@ -38,8 +58,7 @@ Cuidados:
 
 - Use só contas de teste. Quem vir a chave privada assume a conta.
 - Com o modo ligado, a chave também vai para o console do navegador (F12) e para os arquivos baixados do painel.
-- Não deixe o `.env.local` no repositório: confirme que o `.gitignore` do frontend o ignora (o modelo do Vite já ignora `*.local`).
-- Para voltar ao normal, apague a linha (ou o arquivo) e reinicie o frontend.
+- Para voltar ao normal, apague a linha e reinicie o frontend.
 
 ## Configuração do servidor
 

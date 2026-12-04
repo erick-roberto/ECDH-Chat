@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
-  CATEGORIES, isDemoMode, getLogs, subscribeLogs, clearLogs, formatEntry, logsToText, logsToJSONL,
+  CATEGORIES, isDemoMode, isLogsEnabled, getLogs, subscribeLogs, clearLogs, formatEntry, logsToText, logsToJSONL,
 } from './logger';
 
 const LEVEL_ORDER = { debug: 0, info: 1, warn: 2, error: 3 };
@@ -80,6 +80,8 @@ export default function LogPanel() {
   }
 
   const stamp = () => new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+
+  if (!isLogsEnabled()) return null; // logs desligados: nem o botão aparece
 
   if (!open) {
     return (

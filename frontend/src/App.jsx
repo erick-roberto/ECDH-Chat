@@ -13,6 +13,7 @@ import {
 import Login from './Login';
 import LogPanel from './LogPanel';
 import { log, demoSecret, isDemoMode } from './logger';
+import { logKeyDerivation } from './keyTrace';
 import { createSocket, emitAck } from './socket';
 import {
   checkKey, pinKey, acceptNewKey, markVerified, getPin, getVerifiedMap, alreadySeen,
@@ -417,6 +418,7 @@ export default function App() {
 
       await ensureConnected(); // confere o servidor antes de gerar qualquer chave
       const created = createIdentity();
+      logKeyDerivation(id, created.privateKey, 'random');
       log.info('key', 'key_generated', 'Par de chaves secp256k1 gerado neste navegador: escalar aleatório de 256 bits (CSPRNG) × ponto gerador G', {
         userID: id, curve: 'secp256k1', publicKey: created.publicKey, fingerprint: fingerprint(created.publicKey),
         demoPrivateKey: demoSecret(created.privateKey),
@@ -441,6 +443,7 @@ export default function App() {
 
     validatePrivateKey(ident.privateKey);
     const identity = { userID: ident.userID, privateKey: ident.privateKey, publicKey: publicFromPrivate(ident.privateKey) };
+    logKeyDerivation(identity.userID, identity.privateKey, 'restored');
     log.info('key', 'key_restored', 'Chave privada restaurada; a pública foi recalculada a partir dela (ponto G × privada)', {
       userID: identity.userID, publicKey: identity.publicKey, fingerprint: fingerprint(identity.publicKey),
       demoPrivateKey: demoSecret(identity.privateKey),
@@ -592,6 +595,7 @@ export default function App() {
       if (!challenge.success || !challenge.nonce || !challenge.audience) throw new Error('Não foi possível obter o desafio de autenticação.');
 
       const next = createIdentity();
+      logKeyDerivation(previous.userID, next.privateKey, 'random');
       log.info('key', 'rotation_new_key', 'Troca de chave: novo par gerado; a chave ANTIGA vai assinar a nova para provar que quem pede é o dono', {
         userID: previous.userID, oldFingerprint: fingerprint(previous.publicKey), newFingerprint: fingerprint(next.publicKey),
         oldPublicKey: previous.publicKey, newPublicKey: next.publicKey,

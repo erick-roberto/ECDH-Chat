@@ -81,6 +81,20 @@ Adicione `backend/logs/` ao `.gitignore`: o arquivo tem nomes de usuário e chav
 
 Servidor, para o mesmo fluxo: `challenge_issued`, `signature_ok` (prova de posse da chave), `key_registered` (chave pública gravada), `authenticated`.
 
+**Os cálculos da chave** (navegador, categoria `key`, na ordem, ao criar conta, trocar a chave ou restaurar):
+
+| Evento | O que mostra |
+|---|---|
+| `key_step_1_random` | O navegador sorteia 256 bits (`crypto.getRandomValues`): a chave privada *d*. Restaurando, é `key_step_1_given` (veio do backup) |
+| `key_step_2_range` | *d* precisa estar entre 1 e *n*-1 (*n* = ordem da curva, `mathN`) |
+| `key_step_3_curve` | Curva secp256k1, y² = x³ + 7 (mod *p*): `mathP`, `mathA`, `mathB` e o ponto gerador `mathGx`, `mathGy` |
+| `key_step_4_multiply` | Chave pública Q = *d* × G (duplicar e somar): `mathQx`, `mathQy` |
+| `key_step_5_oncurve` | Conferência de que Q está na curva (Qy² = Qx³ + 7 mod *p*) |
+| `key_step_6_compress` | Formato comprimido: prefixo `02` (Qy par) ou `03` (ímpar) + Qx = 33 bytes (`mathCompressed`) |
+| `key_step_7_fingerprint` | SHA-256 da chave pública comprimida (`mathSha256`); os 40 primeiros hex em grupos de 4 são o fingerprint |
+
+Todos esses valores (curva, G, Q, hash) são **públicos** e aparecem inteiros, mesmo sem o modo demonstração. A chave privada e o custo da multiplicação (`demoBits`, `demoDoublings`, `demoAdditions`: quantas duplicações e somas o cálculo faz, que dependem de *d*) só aparecem no modo demonstração. Os cálculos foram conferidos nos testes contra vetores conhecidos da secp256k1 (1·G e 2·G).
+
 **Entrar:** `vault_unlocked` (ou `vault_unlock_failed` se a palavra-passe estiver errada), depois o desafio, e no servidor `key_login`.
 
 **Trocar a chave:**
